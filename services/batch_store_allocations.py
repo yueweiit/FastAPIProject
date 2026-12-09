@@ -12,7 +12,7 @@ from models import BatchImpairmentStore, BatchImpairmentRule, BatchImpairmentRul
 from services.batch_impairment_history import load_effective_rules, rule_at, rule_segments
 
 
-async def load_batch_store_allocations(db, batch_ids, *, lock=False):
+async def load_batch_store_allocations(db, batch_ids, *, lock=False, locked_stores=None):
     if not batch_ids:
         return {}
     if lock:
@@ -21,11 +21,14 @@ async def load_batch_store_allocations(db, batch_ids, *, lock=False):
             .where(BatchImpairmentStore.batch_id.in_(batch_ids))
             .order_by(BatchImpairmentStore.batch_id, BatchImpairmentStore.store_id).with_for_update())).all()
         ids = {store_id for _batch, store_id in pairs}
-        stores = {store.id: store for store in (await db.execute(select(Store).where(Store.id.in_(ids)))).scalars().all()} if ids else {}
+        if locked_stores is None:
+            stores = {s.id: {"id": s.id, "name": s.name, "is_active": s.is_active}
+                      for s in (await db.execute(select(Store).where(Store.id.in_(ids)))).scalars().all()} if ids else {}
+        else:
+            stores = {sid: locked_stores.get(sid, {"id": sid, "name": "", "is_active": False}) for sid in ids}
         result = defaultdict(list)
         for batch_id, store_id in pairs:
-            store = stores[store_id]
-            result[batch_id].append({"id": store.id, "name": store.name, "is_active": store.is_active})
+            result[batch_id].append(stores[store_id])
         return dict(result)
     return await _read_batch_store_allocations(db, BatchImpairmentStore.batch_id.in_(batch_ids))
 
@@ -57,18 +60,18 @@ def require_store_selection(stores):
             "message": "请至少选择一家跌价归属店铺后再保存。"})
 
 
-async def validate_stores(db, ids, *, existing=(), required=True):
+async def validate_stores(db, ids, *, existing=(), required=True, lock=True):
     ids = sorted(set(ids))
     if required:
         require_store_selection(ids)
-    stores = (await db.execute(select(Store).where(Store.id.in_(ids)).order_by(Store.id).with_for_update(read=True)
-        .execution_options(populate_existing=True))).scalars().all() if ids else []
+    stmt = select(Store).where(Store.id.in_(ids)).order_by(Store.id).execution_options(populate_existing=True)
+    stores = (await db.execute(stmt.with_for_update(read=True) if lock else stmt)).scalars().all() if ids else []
     if len(stores) != len(ids) or any(not store.is_active and store.id not in existing for store in stores):
         raise HTTPException(422, detail={"code": "batch_impairment_store_invalid", "message": "请选择存在且启用的跌价归属店铺。"})
     return [{"id": store.id, "name": store.name, "is_active": store.is_active} for store in stores]
 
 
-async def lock_edit_stores(db, batch_id, requested_ids):
+async def lock_edit_stores(db, batch_ids, requested_ids):
     """批次归属重写前先锁涉及店铺，避免批次→Store与销售导入反向。
 
     包含日规则重写涉及的旧店铺及无规则旧批次的创建人回退店铺。
@@ -76,16 +79,17 @@ async def lock_edit_stores(db, batch_id, requested_ids):
     """
     ids = set(requested_ids)
     ids.update((await db.execute(select(BatchImpairmentStore.store_id).where(
-        BatchImpairmentStore.batch_id == batch_id))).scalars().all())
+        BatchImpairmentStore.batch_id.in_(batch_ids)))).scalars().all())
     ids.update((await db.execute(select(BatchImpairmentRuleStore.store_id).join(
         BatchImpairmentRule, BatchImpairmentRule.id == BatchImpairmentRuleStore.rule_id).where(
-        BatchImpairmentRule.batch_id == batch_id))).scalars().all())
+        BatchImpairmentRule.batch_id.in_(batch_ids)))).scalars().all())
     ids.update((await db.execute(select(User.store_id).join(InventoryBatch, InventoryBatch.user_id == User.id).where(
-        InventoryBatch.id == batch_id, User.store_id.is_not(None)))).scalars().all())
+        InventoryBatch.id.in_(batch_ids), User.store_id.is_not(None)))).scalars().all())
     if not ids:
-        return set()
-    return set((await db.execute(select(Store.id).where(Store.id.in_(sorted(ids)))
-        .order_by(Store.id).with_for_update(read=True))).scalars().all())
+        return {}
+    rows = (await db.execute(select(Store.id, Store.name, Store.is_active).where(Store.id.in_(sorted(ids)))
+        .order_by(Store.id).with_for_update(read=True))).all()
+    return {store_id: {"id": store_id, "name": name, "is_active": active} for store_id, name, active in rows}
 
 
 async def replace_stores(db, batch_id, stores):

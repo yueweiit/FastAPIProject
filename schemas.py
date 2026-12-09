@@ -1,6 +1,6 @@
 from datetime import date, datetime, timezone
 from decimal import Decimal
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field, ConfigDict, model_validator, field_serializer, field_validator
@@ -251,6 +251,36 @@ class BatchImpairmentUpdate(BaseModel):
         if any(store_id <= 0 for store_id in value):
             raise ValueError("跌价归属店铺ID必须为正数")
         return sorted(set(value))
+
+
+MAX_BULK_IMPAIRMENT_BATCHES = 200
+BulkImpairmentId = Annotated[int, Field(gt=0)]
+BulkImpairmentVersion = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+BulkImpairmentRequestKey = Annotated[str, Field(min_length=16, max_length=64, pattern=r"^[a-z0-9_-]+$")]
+BatchImpairmentMode = Literal["from_arrival", "from_change_date"]
+
+
+class BatchImpairmentBulkOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    impairment_store_ids: list[BulkImpairmentId] = Field(default_factory=list, max_length=100)
+    impairment_change_mode: BatchImpairmentMode | None = None
+
+    @field_validator("impairment_store_ids")
+    @classmethod
+    def sort_store_ids(cls, value):
+        return sorted(set(value))
+
+
+class BatchImpairmentBulkPreview(BatchImpairmentBulkOptions):
+    batch_ids: list[BulkImpairmentId] = Field(min_length=1, max_length=MAX_BULK_IMPAIRMENT_BATCHES)
+
+
+class BatchImpairmentBulkConfirm(BatchImpairmentBulkOptions):
+    request_key: BulkImpairmentRequestKey
+    impairment_store_ids: list[BulkImpairmentId] = Field(min_length=1, max_length=100)
+    impairment_change_mode: BatchImpairmentMode
+    versions: dict[BulkImpairmentId, BulkImpairmentVersion | None] = Field(min_length=1, max_length=MAX_BULK_IMPAIRMENT_BATCHES)
+    preview_token: str = Field(min_length=1, max_length=2048)
 
 
 class BatchImpairmentRuleResponse(BaseModel):

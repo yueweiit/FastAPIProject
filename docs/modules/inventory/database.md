@@ -101,7 +101,15 @@ sale_cost_details、inventory_period_snapshots 引用批次，不能随意改历
 
 InventoryBatch.edit_version是原持久化字段的基础摘要；AdjustedBatch另纳入调整明细指纹。均是API前置条件，不是数据库列或授权凭据。新cost_basis列是可空加法迁移，无历史回填，首次受保护成本编辑才冻结；DDL见[add_batch_cost_basis.py](../../../migrations/add_batch_cost_basis.py)，migrate.py兼容补列。原FIFO单价及财务调整分配的quantity不回写；接口见[编辑并发保护](api.md#编辑并发保护)。
 
+## batch_impairment_bulk_receipts
+
+批量确认回执独立保存。`actor_id` 和 `request_key` 为复合主键。同键的并发提交等待原事务完成，`request_fingerprint` 校验内容一致性，`items` 保存当次逐批结果，`created_at` 记录保存时间。回执与批次归属及逐批日志同事务写入，读取按当前操作者隔离。提交后发生的归属变更仍可以从对应修改记录查询，原回执保留当次结果。
+
+新表采用InnoDB及utf8mb4。[离线脚本](../../../migrations/add_batch_impairment_bulk_receipts.py)生成建表 SQL，使用方式见[运行说明](../../../PROJECT_RUNBOOK.md#批量归属回执结构准备)。
+
 ## batch_change_logs
+
+归属修改的前后快照含 `effective_impairment`，记录当时实际生效的状态、店铺ID及名称。旧批次沿用的归属按修改时的店铺绑定留痕，可在原绑定后来调整后继续核对。
 
 库存工作台无新增表或持久化字段。opening_quantity/inbound/outbound/adjustment/closing_quantity及stock_status由批次、sales/sale_cost_details和已有日志只读派生，不写回remaining_quantity。日志用于恢复数量基数/调整，业务日期按当前记录；已撤销删除的销售不反推完整订单历史。字段与空值定义见[库存API](api.md#库存查看-api)。
 

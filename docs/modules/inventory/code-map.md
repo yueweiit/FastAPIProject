@@ -1,5 +1,7 @@
 # 入库模块代码映射
 
+两份首页调用[inventory-bulk-allocations.js](../../../static/inventory-bulk-allocations.js)预览和确认已勾选批次，并按回执保留可复核的冲突项。[batch_impairment_edits.py](../../../services/batch_impairment_edits.py)先以回执复合主键串行裁决同键提交，再核对归属版本及锁覆盖范围。店铺共享锁、创建人绑定及库存批次在同一事务核对，共用单批归属写入和`BatchChangeLog`，日志同时保存实际生效归属。隔离测试入口为[test_batch_impairment_bulk.py](../../../tests/test_batch_impairment_bulk.py)及[浏览器回归](../../../tests/inventory_workspace_browser_checks.cjs)。
+
 跌价归属弹窗由`inventory-allocations.js`组织产品副标题、当前批次高亮、店铺选项卡、生效方式说明及底部操作区；两份首页的`.allocation-*`样式仅作用于该弹窗，桌面双列、窄屏单列，保留原复选/单选控件、键盘焦点及错误提示。排版不更改归属默认值、生效模式、权限或保存请求；浏览器回归同时核对整卡点击、空格切换、当前行高亮和手机宽度无横向溢出。
 
 归属保存后的`InventoryAllocations.refreshSaved`等待弹窗`load`结果和原页面`onSaved`，统一捕获同步/异步刷新失败；`refreshPending`与重试按钮只执行GET，`refreshing`防止重复操作，关闭及会话变化使旧回调失效。`syncRefreshButtons`按最新分页及刷新状态恢复按钮。两份首页`loadBatches/loadBatchSkuOptions`向`api/loadProductOptions`传递`isCurrent`，在API处理旧401及正文前隔离会话。浏览器回归覆盖原列表503、弹窗503、仅刷新重试、重复点击、关闭重开及同账号重登后的旧401；不启动main或连接业务数据库。

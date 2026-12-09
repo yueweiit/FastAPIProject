@@ -42,6 +42,7 @@
             shipping_cost:'头程运费',shipping_cost_no:'头程运费单号',last_mile_cost:'尾程派送费',last_mile_cost_no:'尾程派送费单号',
             other_cost:'其他入库成本',other_cost_no:'其他成本单号',shipping_date:'头程发货时间',arrived_at:'入库时间',
             impairment_store_ids:'归属店铺ID',impairment_store_names:'归属店铺',impairment_store_history:'归属生效历史',
+            effective_impairment:'实际生效归属',
             voided_at:'作废时间（UTC）',voided_by:'作废人ID',void_reason:'作废原因',
             count_date:'盘点日期',revision:'保存版本',system_quantity:'盘点时账面数量',actual_quantity:'实盘数量',difference:'盘点差异',note:'备注',
             file_name:'文件名',file_type:'文件类型',sheet_name:'工作表',total_rows:'来源行数',settlement_rows:'结算行数',
@@ -153,6 +154,7 @@
         if(value==null)return t('none');if(value==='')return t('blank');
         if(key==='breakdown'&&typeof value==='object'&&!Array.isArray(value))return Object.entries(value).map(([code,amount])=>`${dict().breakdown[code]||code}：${amount}`).join('\n')||t('none');
         if(key==='impairment_store_history'&&Array.isArray(value))return value.map(rule=>`${rule.effective_date}：${rule.store_names?.join(' / ')||t('none')}`).join('\n');
+        if(key==='effective_impairment'&&Array.isArray(value.store_names))return window.PageInteractions.batchStores.effectiveLabel(value);
         if(Array.isArray(value))return value.map(item=>typeof item==='object'?JSON.stringify(item):String(item)).join(' / ')||t('none');
         if(typeof value==='object')return JSON.stringify(value,null,2);
         if(key==='role')return dict().roles[value]||String(value);

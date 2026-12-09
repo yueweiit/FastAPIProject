@@ -443,7 +443,8 @@ async function main() {
         '/sales-deduction-preview.js':'static/sales-deduction-preview.js',
         '/product-search.js':'static/product-search.js',
         '/inventory-workspace.js': 'static/inventory-workspace.js', '/inventory-assessment.js': 'static/inventory-assessment.js',
-        '/inventory-allocations.js': 'static/inventory-allocations.js', '/inventory-adjustments.js': 'static/inventory-adjustments.js'};
+        '/inventory-allocations.js': 'static/inventory-allocations.js', '/inventory-adjustments.js': 'static/inventory-adjustments.js',
+        '/inventory-bulk-allocations.js': 'static/inventory-bulk-allocations.js'};
     const server = http.createServer((req, res) => {
         if (new URL(req.url,'http://unit.invalid').pathname==='/sales/import-stream') {
             const item={body:'',write:event=>res.write(JSON.stringify(event)+'\n'),end:()=>res.end()};
@@ -468,6 +469,9 @@ async function main() {
         const exportCalls = [];
         const assignmentCalls = [];
         const allocationCalls=[],allocationQueries=[];let allocationGate=null,allocationStatus=200,allocationStoresStatus=200;let allocationTotal=1,allocationTotalAfterSave=null;
+        const bulkPreviews=[],bulkSaves=[],bulkReceiptReads=[],bulkApplied=new Set(),bulkUnavailable=new Map();
+        const bulkReceipts=new Map(),bulkConcurrentEdits=new Set();
+        let bulkDropResponse=false,bulkDropBeforeCommit=false;
         let batchListStatus=200,allocationReadStatus=200,batchListGate=null;
         const salesExportCalls = [];
         const salesListQueries=[],salesSummaryQueries=[];
@@ -635,6 +639,45 @@ async function main() {
                 if(pendingStatus!==200)return route.fulfill({status:pendingStatus,contentType:'application/json',body:JSON.stringify({detail:'<待确认失败测试>'})});
                 return fulfill({items: [], total: 0, page: 1, page_size: 20});
             }
+            if (url.pathname === '/batches/impairment-stores/bulk-preview') {
+                const payload=route.request().postDataJSON();bulkPreviews.push(payload);
+                const stores=payload.impairment_store_ids||[];
+                const mode=payload.impairment_change_mode||'from_change_date';
+                return fulfill({impairment_change_mode:mode,preview_token:stores.length?'bulk-fixture-preview':null,
+                    store_names:stores.map(id=>assignmentStores.find(store=>store.id===id).name),
+                    versions:Object.fromEntries(payload.batch_ids.map(id=>[id,bulkUnavailable.has(id)?null:'a'.repeat(64)])),
+                    items:payload.batch_ids.map(id=>({batch_id:id,batch_no:`IN-TEST-${id}`,
+                        original:id===21&&!bulkApplied.has(id)?{status:'unassigned',store_names:[]}:
+                            {status:'assigned',store_names:[bulkConcurrentEdits.has(id)?'同事新归属':'<店铺A>']},
+                        status:bulkUnavailable.has(id)?'conflict':bulkApplied.has(id)?'unchanged':'ready',
+                        code:bulkUnavailable.get(id)||null,effective_date:mode==='from_arrival'?'2026-08-01':'2026-10-29'}))});
+            }
+            if (url.pathname === '/batches/impairment-stores/bulk') {
+                const payload=route.request().postDataJSON();bulkSaves.push(payload);
+                if (bulkReceipts.has(payload.request_key)) return fulfill(bulkReceipts.get(payload.request_key));
+                if (bulkDropBeforeCommit) {bulkDropBeforeCommit=false;return route.abort('failed');}
+                const ids=Object.keys(payload.versions).map(Number);
+                const items=ids.map(id=>{
+                    if(bulkUnavailable.has(id))return {batch_id:id,status:'conflict',code:bulkUnavailable.get(id)};
+                    if(ids.length>1&&id===21)return {batch_id:id,status:'conflict',code:'batch_impairment_changed'};
+                    const status=bulkApplied.has(id)?'unchanged':'saved';bulkApplied.add(id);
+                    return {batch_id:id,status,code:null};
+                });
+                bulkReceipts.set(payload.request_key,{items});
+                if (bulkDropResponse) {
+                    bulkDropResponse=false;
+                    // A 已保存，回执丢失后又被同事改动。
+                    bulkApplied.delete(1);bulkConcurrentEdits.add(1);
+                    return route.abort('failed');
+                }
+                return fulfill({items});
+            }
+            if (url.pathname.startsWith('/batches/impairment-stores/bulk-receipts/')) {
+                const key=url.pathname.split('/').at(-1);bulkReceiptReads.push(key);
+                if (bulkReceipts.has(key)) return fulfill(bulkReceipts.get(key));
+                return route.fulfill({status:404,contentType:'application/json',body:JSON.stringify({
+                    detail:{code:'batch_impairment_receipt_missing',message:'本次提交暂未查到回执。'}})});
+            }
             if (/^\/batches\/\d+\/impairment-stores$/.test(url.pathname)) {
                 const payload=route.request().postDataJSON();allocationCalls.push(payload);
                 const status=allocationStatus;
@@ -664,7 +707,8 @@ async function main() {
                 const pageNumber=Math.min(Number(url.searchParams.get('page')||1),Math.max(1,Math.ceil(allocationTotal/20)));
                 const start=(pageNumber-1)*20;
                 const items=Array.from({length:Math.min(20,Math.max(0,allocationTotal-start))},(_,i)=>({
-                    ...batchFixture,id:start+i+1,batch_no:start+i===0?batchFixture.batch_no:`IN-TEST-${start+i+1}`}));
+                    ...batchFixture,id:start+i+1,batch_no:start+i===0?batchFixture.batch_no:`IN-TEST-${start+i+1}`}))
+                    .filter(row=>!bulkUnavailable.has(row.id));
                 return fulfill({items,total:allocationTotal,page:pageNumber,page_size:20});
             }
             if (url.pathname === '/inventory/export') {
@@ -1330,12 +1374,121 @@ async function main() {
             check(await page.locator('[data-ial-edit]').count(),0);
             await page.locator('[data-ial-action="close"]').click();
         }
+        // 批量归属复用跨页勾选，冲突回执只留下未成功批次。
+        for (const suffix of ['/','/copy']) {
+            bulkApplied.clear();bulkUnavailable.clear();bulkConcurrentEdits.clear();allocationTotal=21;
+            const originalIds=suffix==='/'?[1,21]:[1,2,3,21];
+            await page.goto(address+suffix);await page.waitForFunction(()=>CURRENT_USER_ID===10);
+            await page.getByRole('button',{name:'入库管理',exact:true}).click();
+            const entry=page.locator('#batch-bulk-impairment-button');
+            await page.locator('[data-batch-select="1"]').waitFor();
+            check(await entry.isDisabled(),true);
+            await page.locator('[data-batch-select="1"]').check();
+            if (suffix==='/copy') {
+                await page.locator('[data-batch-select="2"]').check();
+                await page.locator('[data-batch-select="3"]').check();
+            }
+            await page.evaluate(()=>goBatchPage(2));
+            await page.locator('[data-batch-select="21"]').check();
+            check(await entry.innerText(),`批量分配归属（${originalIds.length} 批）`);
+            await entry.click();
+            const dialog=page.locator('#batch-bulk-impairment-dialog');
+            const previewButton=dialog.locator('[data-bia="preview"]');
+            const confirm=dialog.locator('[data-bia="confirm"]');
+            const mode=dialog.locator('[data-bia="mode"]');
+            await dialog.locator('[data-bia-batch="21"]').waitFor();
+            check(await mode.inputValue(),'from_change_date');
+            check(bulkPreviews.at(-1).batch_ids,originalIds);
+            check(await dialog.locator('[data-bia-batch="1"] td').nth(1).innerText(),'<店铺A>');
+            await previewButton.click();
+            check(await dialog.locator('[data-bia="message"]').innerText(),'请选择至少一家店铺。');
+            await dialog.locator('input[value="8"]').check();
+            await previewButton.click();await confirm.waitFor({state:'visible'});
+            await mode.selectOption('from_arrival');
+            check(await confirm.isVisible(),false);
+            await previewButton.click();await confirm.waitFor({state:'visible'});
+            check(bulkPreviews.at(-1).impairment_change_mode,'from_arrival');
+            check(await dialog.locator('[data-bia-batch="21"] td').nth(3).innerText(),'2026-08-01');
+            await page.setViewportSize({width:390,height:844});
+            check(await dialog.evaluate(node=>{const bounds=node.getBoundingClientRect();return bounds.left>=0&&bounds.right<=innerWidth;}),true);
+            check(await dialog.locator('[data-bia="inputs"]').evaluate(node=>node.scrollWidth<=node.clientWidth+1),true);
+            await page.setViewportSize({width:1440,height:1000});
+            if (suffix==='/') bulkDropResponse=true;
+            else { bulkUnavailable.set(2,'batch_voided'); bulkUnavailable.set(3,'batch_missing'); }
+            await confirm.click();
+            if (suffix==='/') {
+                await dialog.getByText('保存结果待核对，请查询本次回执。',{exact:true}).waitFor();
+                const key=bulkSaves.at(-1).request_key;
+                check(await previewButton.isDisabled(),true);
+                check(await mode.isDisabled(),true);
+                await dialog.getByRole('button',{name:'关闭',exact:true}).click();
+                check(await entry.innerText(),'查看批量归属回执');
+                await page.reload();await page.waitForFunction(()=>CURRENT_USER_ID===10);
+                await page.getByRole('button',{name:'入库管理',exact:true}).click();
+                await entry.getByText('查看批量归属回执',{exact:true}).waitFor();
+                await entry.click();
+                const readsBefore=bulkPreviews.length,savesBefore=bulkSaves.length;
+                await dialog.getByRole('button',{name:'查询本次回执',exact:true}).click();
+                await dialog.getByText('已保存 1 批 · 无需变更 0 批 · 未保存 1 批',{exact:true}).waitFor();
+                check(bulkReceiptReads.at(-1),key);
+                check([bulkPreviews.length,bulkSaves.length],[readsBefore,savesBefore]);
+                check(await dialog.locator('[data-bia-batch="1"] td').last().innerText(),'已保存');
+            } else {
+                await dialog.getByText('已保存 1 批 · 无需变更 0 批 · 未保存 3 批',{exact:true}).waitFor();
+                check(await dialog.locator('[data-bia-batch="2"] td').last().innerText(),'批次已作废');
+                check(await dialog.locator('[data-bia-batch="3"] td').last().innerText(),'批次已不存在');
+            }
+            check(await dialog.locator('[data-bia-batch="21"] td').last().innerText(),'归属或到货日期已变化，请重新核对');
+            check(await dialog.locator('input[value="8"]').isChecked(),true);
+            check(await mode.inputValue(),'from_arrival');
+            check(await entry.innerText(),'批量分配归属（1 批）');
+            await previewButton.click();await confirm.waitFor({state:'visible'});
+            check(bulkPreviews.at(-1).batch_ids,[21]);
+            if (suffix==='/') {
+                // 首次请求在提交前断开。查询不到回执时，显式重试同一请求。
+                bulkDropBeforeCommit=true;
+                await confirm.click();
+                await dialog.getByText('保存结果待核对，请查询本次回执。',{exact:true}).waitFor();
+                const attempt=bulkSaves.at(-1);
+                await dialog.getByRole('button',{name:'查询本次回执',exact:true}).click();
+                const retry=dialog.getByRole('button',{name:'重试原提交',exact:true});
+                await retry.waitFor({state:'visible'});
+                check(await previewButton.isDisabled(),true);
+                await retry.click();
+                await dialog.getByText('已保存 1 批 · 无需变更 0 批 · 未保存 0 批',{exact:true}).waitFor();
+                check(bulkSaves.at(-1),attempt);
+            } else await confirm.click();
+            await dialog.getByText('已保存 1 批 · 无需变更 0 批 · 未保存 0 批',{exact:true}).waitFor();
+            check(Object.keys(bulkSaves.at(-1).versions),['21']);
+            await dialog.getByRole('button',{name:'关闭',exact:true}).click();
+            check(await entry.isDisabled(),true);
+            if(suffix==='/')await page.evaluate(()=>goBatchPage(2));
+            await page.locator('[data-batch-select="21"]').waitFor();
+            check(await page.locator('[data-batch-select="21"]').isChecked(),false);
+            if (suffix==='/copy') {
+                await page.evaluate(()=>goBatchPage(1));
+                await page.locator('[data-batch-select="1"]').check();
+                check(await page.locator('[data-batch-select="2"]').count(),0);
+                check(await page.locator('[data-batch-select="3"]').count(),0);
+                bulkUnavailable.set(1,'batch_voided');
+                await entry.click();
+                await dialog.getByText('批次已作废',{exact:true}).waitFor();
+                check(await previewButton.isDisabled(),true);
+                await dialog.getByRole('button',{name:'关闭',exact:true}).click();
+                check(await entry.isDisabled(),true);
+            }
+        }
+        bulkUnavailable.clear();
         allocationTotal=1;batchFixture.remaining_quantity=70;
         role='viewer';await page.reload();await page.waitForFunction(()=>CURRENT_ROLE==='viewer');
         await page.getByRole('button',{name:'库存',exact:true}).click();await page.locator('[data-iw-allocation="1"]').click();
         await page.locator('#ial-rows tr').waitFor();check(await page.locator('[data-ial-edit]').count(),0);
         check(await page.getByText('当前账号只读，管理员和运营可维护归属。',{exact:true}).isVisible(),true);
-        await page.locator('[data-ial-action="close"]').click();role='admin';await page.reload();await page.waitForFunction(()=>CURRENT_ROLE==='admin');
+        await page.locator('[data-ial-action="close"]').click();
+        await page.getByRole('button',{name:'入库管理',exact:true}).click();
+        await page.locator('[data-batch-select="1"]').waitFor();
+        check(await page.locator('#batch-bulk-impairment-button').isVisible(),false);
+        role='admin';await page.reload();await page.waitForFunction(()=>CURRENT_ROLE==='admin');
         const septemberSalesReport = {
             store_id:7, store_name:'店铺A', currency:'MXN', exchange_rate_store_id:7,
             exchange_rate_policy:'store_month_report_v1', exchange_rate_month:'2026-09',

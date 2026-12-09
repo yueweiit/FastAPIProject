@@ -13,7 +13,7 @@ from services.inventory_activity import business_today
 BATCH_FIELDS = {'product_id','batch_no','quantity','remaining_quantity','purchase_price','total_amount',
     'unit_cost','dingtalk_order_no','shipping_cost','shipping_cost_no','last_mile_cost','last_mile_cost_no',
     'other_cost','other_cost_no','shipping_date','arrived_at','impairment_store_ids','impairment_store_names',
-    'impairment_store_history','voided_at','voided_by','void_reason'}
+    'impairment_store_history','effective_impairment','voided_at','voided_by','void_reason'}
 # 按真实实体逐项允许业务字段，不能用近似字段名或开放整份审计JSON。
 FINANCE_FIELDS = {
     'inventory_cost_adjustments': {'id','source_ref','category','allocation_basis','amount','currency',

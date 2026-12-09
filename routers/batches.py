@@ -4,7 +4,7 @@ from io import BytesIO
 import re
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
 from openpyxl import Workbook
 from openpyxl.drawing.image import Image as ExcelImage
@@ -16,7 +16,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
 from models import InventoryBatch, Product, User, Sale, SaleCostDetail, Store, BatchChangeLog
 from schemas import (BatchCreate, BatchUpdate, BatchVoidRequest, BatchPageResponse, BatchListItemResponse,
-                     BatchResponse, BatchChangeLogPageResponse, BatchImpairmentUpdate)
+                     BatchResponse, BatchChangeLogPageResponse, BatchImpairmentUpdate,
+                     BatchImpairmentBulkPreview, BatchImpairmentBulkConfirm, BulkImpairmentRequestKey)
 from auth import get_current_user, RequireAdmin, RequireOperator, RequireAnyRole
 from services.cost_layers import load_cost_layers, AdjustedBatch
 from services.finance_config import financial_controls_enabled
@@ -24,6 +25,8 @@ from services.batch_edits import freeze_cost_basis, restate_costs
 from services.batch_store_allocations import (AssignedBatch, batch_default_stores, load_batch_store_allocations,
                                               lock_edit_stores, replace_stores, validate_stores, with_batch_default_store)
 from services.batch_impairment_history import business_today, load_rules, save_change, initialize_unassigned
+from services.batch_impairment_edits import (batch_change_values as _batch_change_values, save_batch_impairment,
+                                             preview_bulk_impairment, confirm_bulk_impairment, bulk_impairment_receipt)
 from services.inventory_adjustment_ledger import (batch_adjustment_lines, business_now, is_gain_receipt,
     lock_inventory_count_batches, require_after_adjustment)
 
@@ -144,7 +147,7 @@ async def create_batch(
 
 
 async def _batch_edit_context(db, batch_id, edit_version, *, store_ids=None):
-    locked_stores = await lock_edit_stores(db, batch_id, store_ids) if store_ids is not None else None
+    locked_stores = await lock_edit_stores(db, [batch_id], store_ids) if store_ids is not None else None
     batch = await _locked_batch(db, batch_id)
     if not batch:
         raise HTTPException(status_code=404, detail="批次不存在")
@@ -294,26 +297,31 @@ async def update_batch_impairment_stores(
     """库存页独立维护归属，不接收或改写批次数量、成本和到货日期。"""
     batch, layers, stores, history, _current = await _batch_edit_context(db, batch_id, data.edit_version,
         store_ids=data.impairment_store_ids)
-    before = _batch_change_values(batch, layers, stores, history)
     selected = await validate_stores(db, data.impairment_store_ids, existing=[store["id"] for store in stores])
-    history = await save_change(db, batch, stores, selected, history, data.impairment_change_mode,
-                                arrived_at=batch.arrived_at)
-    await replace_stores(db, batch_id, selected)
-    db.add(BatchChangeLog(batch_id=batch.id, batch_no=batch.batch_no, action="update",
-        actor_id=user.id, actor_username=user.username, actor_role=user.role,
-        before_values=before, after_values=_batch_change_values(batch, layers, selected, history)))
+    history = await save_batch_impairment(db, batch, layers, stores, history, selected, data.impairment_change_mode,
+                                          (user.id, user.username, user.role))
     response = BatchResponse.model_validate(AssignedBatch(AdjustedBatch(batch, layers), selected, history))
     await db.commit()
     return response
 
 
-def _batch_change_values(batch, layers=(), stores=(), history=()):
-    values = BatchResponse.model_validate(AssignedBatch(AdjustedBatch(batch, layers), stores, history)).model_dump(mode="json", exclude={
-        "base_unit_cost", "cost_adjustment_per_unit", "cost_status", "edit_version",
-    })
-    # 日志保留当时页面的实际金额，原始成本依据另存cost_basis且不接受客户端覆盖。
-    values.update(values.pop("edit_values") or {})
-    return values
+@router.post("/impairment-stores/bulk-preview")
+async def preview_batch_impairment_stores(data: BatchImpairmentBulkPreview, db: AsyncSession = Depends(get_db),
+                                           user: User = Depends(RequireOperator)):
+    return await preview_bulk_impairment(db, data, user)
+
+
+@router.post("/impairment-stores/bulk")
+async def bulk_update_batch_impairment_stores(data: BatchImpairmentBulkConfirm, db: AsyncSession = Depends(get_db),
+                                               user: User = Depends(RequireOperator)):
+    return await confirm_bulk_impairment(db, data, user)
+
+
+@router.get("/impairment-stores/bulk-receipts/{request_key}")
+async def get_batch_impairment_bulk_receipt(request_key: BulkImpairmentRequestKey, response: Response,
+                                            db: AsyncSession = Depends(get_db), user: User = Depends(RequireOperator)):
+    response.headers["Cache-Control"] = "no-store"
+    return await bulk_impairment_receipt(db, user.id, request_key)
 
 
 @router.get("/{batch_id}/logs", response_model=BatchChangeLogPageResponse)

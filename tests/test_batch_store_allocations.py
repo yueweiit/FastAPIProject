@@ -212,7 +212,7 @@ class BatchStoreAllocationTests(unittest.IsolatedAsyncioTestCase):
     async def test_inventory_assignment_allows_operator_and_rolls_back_failed_store_write(self):
         before = await self.batch()
         payload={"impairment_store_ids":[7,8],"edit_version":before["edit_version"],"impairment_change_mode":"from_arrival"}
-        with patch("routers.batches.replace_stores", new=AsyncMock(side_effect=RuntimeError('write failed'))):
+        with patch("services.batch_impairment_edits.replace_stores", new=AsyncMock(side_effect=RuntimeError('write failed'))):
             with self.assertRaises(RuntimeError):
                 await self.client.put('/batches/1/impairment-stores',json=payload)
         self.assertEqual((await self.batch())["edit_version"],before["edit_version"])

@@ -200,3 +200,9 @@ async def inventory_adjustments_script():
 async def inventory_allocations_script():
     return FileResponse(BASE_DIR / "static" / "inventory-allocations.js", media_type="text/javascript",
                         headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"})
+
+
+@app.get("/inventory-bulk-allocations.js", include_in_schema=False)
+async def inventory_bulk_allocations_script():
+    return FileResponse(BASE_DIR / "static" / "inventory-bulk-allocations.js", media_type="text/javascript",
+                        headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"})

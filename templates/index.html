@@ -537,6 +537,11 @@
         .allocation-actions p { color:var(--muted); font-size:var(--font-size-small); line-height:1.7; }
         .allocation-actions > div { display:flex; gap:10px; margin-left:auto; }
         .allocation-actions .btn { min-width:100px; }
+        #batch-bulk-impairment-dialog [data-bia="inputs"] { margin:0; padding:0; border:0; min-width:0; }
+        #batch-bulk-impairment-dialog .allocation-store-options { margin:0; }
+        #batch-bulk-impairment-mode { display:block; width:100%; min-width:0; margin:6px 0 12px; }
+        #batch-bulk-impairment-dialog [data-bia="table"] { margin-top:16px; }
+        #batch-bulk-impairment-dialog .allocation-actions > div { flex-wrap:wrap; }
         @media(max-width:760px) {
             .allocation-dialog { padding:18px; }
             .allocation-dialog .allocation-heading h3 { font-size:18px; }
@@ -918,6 +923,7 @@
                         </div>
                     </div>
                     <button id="batch-export-button" class="btn btn-primary" onclick="exportAllBatches()" title="导出当前批次列表">批量导出</button>
+                    <button id="batch-bulk-impairment-button" type="button" class="btn btn-secondary" onclick="openBatchBulkImpairment()" hidden disabled></button>
                     <button class="btn btn-secondary" onclick="loadBatches()">刷新</button>
                 </div>
             </div>
@@ -1293,7 +1299,7 @@ async function api(method, url, body, requestOptions = {}) {
     const res = await fetch(API + url, opts);
     ensureCurrent();
     if (res.status === 401) { handleSessionExpired(); throw new Error('登录已过期'); }
-    if (res.status === 403) throw new Error('权限不足');
+    if (res.status === 403) throw Object.assign(new Error('权限不足'), {status:403});
     const raw = await res.text();
     ensureCurrent();
     let data = null;
@@ -1307,7 +1313,7 @@ async function api(method, url, body, requestOptions = {}) {
             throw new Error(`服务响应无效 (${res.status})`);
         }
     }
-    if (!res.ok) throw new Error(formatApiError(data?.detail, raw || res.statusText));
+    if (!res.ok) throw Object.assign(new Error(formatApiError(data?.detail, raw || res.statusText)), {status:res.status});
     return data;
 }
 
@@ -2568,6 +2574,7 @@ function toggleAllBatchSelection(checked) {
 }
 
 function updateBatchSelectionState() {
+    window.InventoryBulkAllocations?.updateButton(selectedBatchIds.size, isOperator() && !document.getElementById('batch-voided-only').checked);
     const selectAll = document.getElementById('batch-select-all');
     if (!selectAll) return;
     const visibleIds = currentBatchList.map(batch => Number(batch.id));
@@ -2635,6 +2642,20 @@ async function openBatchImpairmentStores(id) {
     const product = batch._product || {};
     await window.InventoryAllocations.open(batch.product_id, `${product.sku || ''} · ${product.name || batch.batch_no}`, () => loadBatches(), id);
 }
+
+function openBatchBulkImpairment() {
+    const workflow = window.InventoryBulkAllocations;
+    if (!workflow || !isOperator() || (!selectedBatchIds.size && !workflow.hasPending())
+        || document.getElementById('batch-voided-only').checked) return;
+    return workflow.open([...selectedBatchIds], (remaining, handled) => {
+        handled.forEach(id => selectedBatchIds.delete(id));
+        remaining.forEach(id => selectedBatchIds.add(id));
+        document.querySelectorAll('[data-batch-select]').forEach(input => {
+            input.checked = selectedBatchIds.has(Number(input.dataset.batchSelect));
+        });
+        updateBatchSelectionState();
+    }, loadBatches);
+}
 let batchSearchControl = null;
 let batchSearchProduct = null;
 
@@ -2683,6 +2704,7 @@ function clearBatchSearch() {
 
 function switchBatchVoidFilter() {
     selectedBatchIds.clear();
+    updateBatchSelectionState();
     batchPage = 1;
     loadBatches();
 }
@@ -2922,6 +2944,8 @@ function resetBatchExportSession() {
     batchExportBusy = false;
     selectedBatchIds.clear();
     updateBatchSelectionState();
+    window.InventoryBulkAllocations?.reset();
+    window.InventoryBulkAllocations?.updateButton(0, false);
     document.getElementById('batch-export-button').disabled = false;
     setBatchExportStatus('');
 }
@@ -4149,6 +4173,7 @@ initializeAuth();
 <script src="/inventory-assessment.js" defer></script>
 <script src="/inventory-adjustments.js" defer></script>
 <script src="/inventory-allocations.js" defer></script>
+<script src="/inventory-bulk-allocations.js" defer></script>
 </body>
 </html>
 

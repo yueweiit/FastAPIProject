@@ -5,7 +5,7 @@ let checks=0;const check=(a,b)=>{assert.deepEqual(a,b);checks++;};
 const wait=()=>{let resolve;const promise=new Promise(done=>resolve=done);return {promise,resolve};};
 async function main(){
  const files={'/':'templates/index.html','/copy':'index.html'};
- for(const name of ['page-interactions','operation-logs','sales-import-progress','product-search','sales-ledger','sales-pending','inventory-workspace','inventory-assessment','inventory-allocations'])files['/'+name+'.js']='static/'+name+'.js';
+ for(const name of ['page-interactions','operation-logs','sales-import-progress','product-search','sales-ledger','sales-pending','inventory-workspace','inventory-assessment','inventory-allocations','inventory-bulk-allocations'])files['/'+name+'.js']='static/'+name+'.js';
  files['/sales-fields.json']='static/sales-fields.zh-CN.json';
  const server=http.createServer((req,res)=>{const file=files[new URL(req.url,'http://fixture').pathname];if(!file){res.writeHead(404);res.end();return;}
   res.setHeader('Content-Type',file.endsWith('.js')?'text/javascript; charset=utf-8':file.endsWith('.json')?'application/json':'text/html; charset=utf-8');res.end(fs.readFileSync(file));});
@@ -58,9 +58,11 @@ async function main(){
     if(source==='products')return ok({...row,record_kind:'change',actor_role:'admin',unknown_before_fields:['name'],before_values:{sku:'OLD'},after_values:{sku:'NEW',name:'<新名称>'},changes:[{field:'sku',before:'OLD',after:'NEW',before_known:true},{field:'name',before:null,after:'<新名称>',before_known:false}]});
     if(source==='accounts')return ok({...row,record_kind:'change',actor_role:'admin',before_values:{username:'target'},after_values:{username:'target',password_changed:true},changes:[{field:'password_changed',before:null,after:true}]});
     if(source==='batch'&&slowDetail){const held=slowDetail;slowDetail=null;held.seen.resolve();await held.promise;return ok({...row,reason:'不应显示的旧详情',record_kind:'change',changes:[],before_values:{},after_values:{}});}
+    const oldOwner={status:'legacy',store_ids:[7],store_names:['<原店铺>']};
+    const newOwner={status:'assigned',store_ids:[8],store_names:['新店铺']};
     return ok({...row,actor_role:source==='batch'?'operator':undefined,record_kind:['batch','finance'].includes(source)?'change':source==='stock_count'?'snapshot':'business_history',reason:source==='stock_count'?'实盘备注':null,
-     before_values:source==='batch'?{quantity:100}:source==='finance'?{amount:'1.0000'}:{},after_values:source==='finance'?{amount:'2.0000'}:source==='batch'?{quantity:120,void_reason:'<说明>'}:source==='stock_count'?{system_quantity:100,actual_quantity:92,difference:-8,revision:2}:{file_name:'来源文件.xlsx',status:'rolled_back',sales_created:23,pending_confirmation:2},
-     changes:source==='finance'?[{field:'amount',before:'1.0000',after:'2.0000'}]:source==='batch'?[{field:'quantity',before:100,after:120},{field:'void_reason',before:null,after:'<说明>'}]:[]});
+     before_values:source==='batch'?{quantity:100,effective_impairment:oldOwner}:source==='finance'?{amount:'1.0000'}:{},after_values:source==='finance'?{amount:'2.0000'}:source==='batch'?{quantity:120,void_reason:'<说明>',effective_impairment:newOwner}:source==='stock_count'?{system_quantity:100,actual_quantity:92,difference:-8,revision:2}:{file_name:'来源文件.xlsx',status:'rolled_back',sales_created:23,pending_confirmation:2},
+     changes:source==='finance'?[{field:'amount',before:'1.0000',after:'2.0000'}]:source==='batch'?[{field:'quantity',before:100,after:120},{field:'void_reason',before:null,after:'<说明>'},{field:'effective_impairment',before:oldOwner,after:newOwner}]:[]});
    }
    return ok([]);
   });
@@ -97,6 +99,8 @@ async function main(){
    const first=page.locator('#ol-body [data-ol-detail]').first();await first.click();
    await page.locator('#ol-detail-body .ol-detail-table').first().waitFor();
    check(await page.locator('#ol-detail-body').innerText().then(text=>text.includes('100')&&text.includes('120')&&text.includes('运营')),true);
+   const ownershipChange=page.locator('#ol-detail-body tr').filter({hasText:'实际生效归属'}).first();
+   check(await ownershipChange.locator('td').allTextContents(),['<原店铺>（沿用原归属）','新店铺']);
    check(await page.locator('#ol-detail-body').innerText().then(text=>text.includes('原记录未保存操作原因')),true);
    check(await page.locator('#ol-detail-body script').count(),0);
    await page.locator('.ol-full summary').click();check(await page.locator('.ol-full table').isVisible(),true);

@@ -134,6 +134,16 @@
 
 顶部“商品名称 / SKU”和按商品查看均支持输入联想，复用现有`GET /products`分页搜索全部商品，不限当前库存页；候选展示SKU及名称。点选按ID精确筛选和导出，不选则保留关键字查询。总览增量支持可选product_id，不改原响应、权限或数据库结构；这次需加载更新后的Python路由及共享JS/两份页面，手动重启本地后端并强制刷新。交互和导出选择规则见[库存查看流程](docs/modules/inventory/workflow.md#库存查看与每日进出)。
 
+### 批量归属回执结构准备
+
+批量分配归属的确认和回执查询使用 `batch_impairment_bulk_receipts`。回执与现有批次归属、逐批修改日志同事务保存。升级前在获准目标库核对并准备回执表，随后同步后端和两份首页所用的批量归属脚本。离线生成命令仅输出 SQL。
+
+```powershell
+.\.venv\Scripts\python.exe migrations/add_batch_impairment_bulk_receipts.py --write-sql output/batch_impairment_bulk_receipts.sql
+```
+
+表字段及复合主键见[库存字典](docs/modules/inventory/database.md#batch_impairment_bulk_receipts)。
+
 ## 库存盘点与跌价（2026-10-29）
 
 该功能的审查修复同步services/inventory_activity.py（内部逐批截止日余量）、services/inventory_assessment.py、routers/inventory.py、services/inventory_export.py和static/inventory-assessment.js：跨批次数量更正抵消时仍标金额待核对；viewer入库统计排除作废；保存期间锁定表单，失败恢复并保留输入。该次修复无API字段/数据库结构变更，不需新DDL或回填；审查阶段仅执行隔离测试，未执行DDL或重启8010。当前本地表结构及真实页面核验结果见下文，不再将该本地库标为待建表。

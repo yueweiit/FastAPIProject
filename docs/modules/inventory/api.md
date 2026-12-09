@@ -20,6 +20,20 @@
 
 `GET /batches` 的逐批数据新增 `effective_impairment`（`status`、`store_names`），供归属明细按上海当日显示，状态与库存总览一致。无日规则时先读取手工归属，再沿用创建人的绑定店铺。`impairment_store_ids` 仍用于编辑时回显手工选择，`impairment_store_history` 仍返回完整的生效记录。带 `page` 时返回分页对象，省略时返回数组。
 
+### 批量分配归属
+
+以下接口均要求管理员或运营权限。批次范围以勾选ID为准，一次最多200批，目标店铺最多100家。店铺必须存在且启用。
+
+| 方法与路径 | 请求 | 返回 |
+| --- | --- | --- |
+| `POST /batches/impairment-stores/bulk-preview` | `batch_ids`、可选 `impairment_store_ids`、可选 `impairment_change_mode` | `items` 逐批列出 `batch_id`、`batch_no`、`original`、`effective_date`、`status` 和 `code`，并返回 `store_names`、`impairment_change_mode` 和 `versions`。已选目标店铺时返回 `preview_token` |
+| `POST /batches/impairment-stores/bulk` | `versions`、`preview_token`、`impairment_store_ids` 和 `impairment_change_mode` 沿用预览值，首次提交时生成 `request_key` | `items` 列出每批的 `batch_id`、`status`、`code` |
+| `GET /batches/impairment-stores/bulk-receipts/{request_key}` | 原提交的 `request_key` | 当前操作者的原始逐批回执，提交尚未完成或请求属于其他账号时返回404 |
+
+预览状态为 `ready`、`unchanged`、`conflict`，确认状态为 `saved`、`unchanged`、`conflict`。冲突原因码为 `batch_missing`、`batch_voided` 或 `batch_impairment_changed`。前两种保留在回执中，后续勾选仅保留可复核的批次。凭据绑定操作者、上海日期、目标店铺、模式及逐批归属版本，有效期15分钟。无效、过期或跨日返回 `batch_impairment_preview_invalid`，目标店铺失效返回 `batch_impairment_store_invalid`。
+
+`request_key` 由16至64位小写字母、数字、连字符或下划线组成，按操作者区分。无回执时允许重试原请求，服务端先对同一请求键串行裁决，再校验预览。相同请求返回原回执，预览过期后仍可查询已提交结果。相同键更换内容返回409 `batch_impairment_request_conflict`。逐批回执、归属变动和审计日志一起提交。事务故障回滚待写记录，缺少回执表返回503 `batch_impairment_receipt_schema_required`。表结构见[库存字典](database.md#batch_impairment_bulk_receipts)。
+
 ## 库存查看 API
 
 ### 盘点与跌价扩展

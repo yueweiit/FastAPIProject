@@ -327,6 +327,18 @@ class BatchChangeLog(Base):
     )
 
 
+class BatchImpairmentBulkReceipt(Base):
+    """批量归属的逐批回执，随归属和修改日志在同一事务提交。"""
+    __tablename__ = "batch_impairment_bulk_receipts"
+    __table_args__ = {"mysql_engine": "InnoDB", "mysql_charset": "utf8mb4"}
+
+    actor_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    request_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    request_fingerprint: Mapped[str] = mapped_column(String(64))
+    items: Mapped[list[dict]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
 class Sale(Base):
     """销售记录 - 每笔订单"""
     __tablename__ = "sales"

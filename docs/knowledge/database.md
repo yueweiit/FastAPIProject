@@ -2,7 +2,7 @@
 
 ## 存储边界
 
-主业务及认证数据由 [database.py](../../database.py) 的 mysql+aiomysql 异步引擎存储于 MySQL，默认库名 inventory_fifo。[models.py](../../models.py) 定义38张ORM表，其中8张财务增强表及1张扩展业务审计表默认关闭。2026-10-13 在独立本地测试库核验两张新增认证表为 InnoDB、一次性事务及并发刷新，既有业务记录比较一致。生产表、字段、外键、索引、引擎及数据量仍需单独核验。
+主业务及认证数据由 [database.py](../../database.py) 的 mysql+aiomysql 异步引擎存储于 MySQL，默认库名 inventory_fifo。[models.py](../../models.py) 定义39张ORM表，其中8张财务增强表及1张扩展业务审计表默认关闭。2026-10-13 在独立本地测试库核验两张新增认证表为 InnoDB、一次性事务及并发刷新，既有业务记录比较一致。生产表、字段、外键、索引、引擎及数据量仍需单独核验。
 
 OA PostgreSQL 是外部只读数据源，读取 SQL 中未加 schema 限定的 ding_approval_instance，解析依赖数据库 search_path。EIMS 通过 HTTPS 提供认证，使用独立数据库。图片存放在 uploads/，数据库保存路径。依据：[OA 服务](../../services/oa_office_expenses.py)、[商品路由](../../routers/products.py)、[EIMS 服务](../../services/eims_sso.py)。
 
@@ -28,6 +28,7 @@ OA PostgreSQL 是外部只读数据源，读取 SQL 中未加 schema 限定的 d
 | batch_impairment_stores | BatchImpairmentStore | 手工指定批次跌价均分店铺，复合主键/外键 | [库存数据库](../modules/inventory/database.md#batch_impairment_stores) |
 | batch_impairment_rules | BatchImpairmentRule | 批次归属生效日及显式/隐式来源，批次/日期唯一 | [库存数据库](../modules/inventory/database.md#batch_impairment_rules与batch_impairment_rule_stores) |
 | batch_impairment_rule_stores | BatchImpairmentRuleStore | 每段归属的均分店铺，复合主键/外键 | [库存数据库](../modules/inventory/database.md#batch_impairment_rules与batch_impairment_rule_stores) |
+| batch_impairment_bulk_receipts | BatchImpairmentBulkReceipt | 操作者和请求键唯一，保存原始逐批确认回执 | [回执字典](../modules/inventory/database.md#batch_impairment_bulk_receipts) |
 | batch_change_logs | BatchChangeLog | 批次修改前后值、操作者和UTC时间 | [库存数据库](../modules/inventory/database.md) |
 | sales | Sale | 商品出库、店铺、售价、成本、费用、利润 | [销售数据库](../modules/sales/database.md) |
 | sale_cost_details | SaleCostDetail | 销售扣减原批次的审计明细 | [销售数据库](../modules/sales/database.md) |

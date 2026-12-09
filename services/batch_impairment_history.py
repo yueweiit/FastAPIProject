@@ -30,7 +30,7 @@ def business_today():
     return datetime.now(ZoneInfo("Asia/Shanghai")).date()
 
 
-async def load_rules(db, batch_ids, *, lock=False):
+async def load_rules(db, batch_ids, *, lock=False, locked_stores=None):
     if not batch_ids:
         return {}
     if lock:
@@ -45,8 +45,12 @@ async def load_rules(db, batch_ids, *, lock=False):
             .order_by(BatchImpairmentRuleStore.rule_id, BatchImpairmentRuleStore.store_id)
             .with_for_update())).all() if ids else []
         store_ids = {row.store_id for row in pairs}
-        stores = {s.id: {"id": s.id, "name": s.name, "is_active": s.is_active}
-                  for s in (await db.execute(select(Store).where(Store.id.in_(store_ids)))).scalars().all()} if store_ids else {}
+        if locked_stores is None:
+            stores = {s.id: {"id": s.id, "name": s.name, "is_active": s.is_active}
+                      for s in (await db.execute(select(Store).where(Store.id.in_(store_ids)))).scalars().all()} if store_ids else {}
+        else:
+            # 批次排队期间可能新增归属店铺，保留ID供调用方报告该批冲突。
+            stores = {sid: locked_stores.get(sid, {"id": sid, "name": "", "is_active": False}) for sid in store_ids}
         grouped = defaultdict(list)
         for row in pairs:
             grouped[row.rule_id].append(stores[row.store_id])
@@ -96,24 +100,36 @@ async def initialize_unassigned(db, batch):
     return [StoreRule(batch.arrived_at.date(), [], True)]
 
 
-async def save_change(db, batch, old_stores, new_stores, history, mode, *, arrived_at):
-    """历史更正替换整段规则；按日变更保留基线，当日再次更正合并为一条。"""
+def planned_rules(batch, old_stores, new_stores, history, mode, *, arrived_at, today, fallback):
     old_ids, new_ids = [s["id"] for s in old_stores], [s["id"] for s in new_stores]
     if old_ids == new_ids and (mode == "from_change_date" or not history):
         return history
+    if mode == "from_arrival":
+        return [StoreRule(arrived_at.date(), new_stores or fallback, bool(new_stores))]
+    rules = list(history) or [StoreRule(min(batch.arrived_at.date(), arrived_at.date(), today),
+                                       old_stores or fallback, bool(old_stores))]
+    # 新选择覆盖当天及尚未生效的旧基线，避免未来到货时自动切回旧归属。
+    rules = [rule for rule in rules if rule.effective_date < today]
+    rules.append(StoreRule(today, new_stores or fallback, bool(new_stores)))
+    return sorted(rules, key=lambda rule: rule.effective_date)
+
+
+async def creator_store(db, batch):
     owner = await db.get(User, batch.user_id) if batch.user_id is not None else None
     store = await db.get(Store, owner.store_id) if owner is not None and owner.store_id is not None else None
-    fallback = [{"id": store.id, "name": store.name, "is_active": store.is_active}] if store else []
-    today = business_today()
-    if mode == "from_arrival":
-        rules = [StoreRule(arrived_at.date(), new_stores or fallback, bool(new_stores))]
-    else:
-        rules = list(history) or [StoreRule(min(batch.arrived_at.date(), arrived_at.date(), today),
-                                           old_stores or fallback, bool(old_stores))]
-        # 新选择覆盖当天及尚未生效的旧基线，避免未来到货时自动切回旧归属。
-        rules = [rule for rule in rules if rule.effective_date < today]
-        rules.append(StoreRule(today, new_stores or fallback, bool(new_stores)))
-        rules.sort(key=lambda rule: rule.effective_date)
+    return [{"id": store.id, "name": store.name, "is_active": store.is_active}] if store else []
+
+
+async def save_change(db, batch, old_stores, new_stores, history, mode, *, arrived_at, today=None, fallback=None):
+    """历史更正替换整段规则；按日变更保留基线，当日再次更正合并为一条。"""
+    if fallback is None:
+        fallback = []
+        if not new_stores or (mode == "from_change_date" and not history and not old_stores):
+            fallback = await creator_store(db, batch)
+    rules = planned_rules(batch, old_stores, new_stores, history, mode, arrived_at=arrived_at,
+                          today=today or business_today(), fallback=fallback)
+    if rules is history:
+        return history
     ids = select(BatchImpairmentRule.id).where(BatchImpairmentRule.batch_id == batch.id)
     await db.execute(delete(BatchImpairmentRuleStore).where(BatchImpairmentRuleStore.rule_id.in_(ids)))
     await db.execute(delete(BatchImpairmentRule).where(BatchImpairmentRule.batch_id == batch.id))
