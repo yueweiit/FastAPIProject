@@ -48,7 +48,7 @@ def fixture(*, owner=7, sale_store=7, invalid=False, second_owner=None,
                                  effective_date=date(2026, 8, 1))]
         sales = []
     return SimpleNamespace(execute=AsyncMock(side_effect=[result(batches), result(rules), result(sales),
-                           result([]), result([]), result([]), result([])]),
+                            result([]), result([]), result([])]),
                            commit=AsyncMock(), info={})
 
 
@@ -144,12 +144,12 @@ class ProvisionReportingTests(unittest.IsolatedAsyncioTestCase):
         adjustments = await _sale_provision_adjustments(db, REPORT)
         self.assertEqual(adjustments[1], (Decimal(5), ""))
         self.assertEqual(adjustments[2], (Decimal(30), ""))
-        self.assertEqual(db.execute.await_count, 7)
+        self.assertEqual(db.execute.await_count, 6)
 
     async def test_later_safety_rule_preserves_other_store_previous_month_amounts(self):
         def data():
             db = fixture(owner=8, sale_store=8, invalid=True)
-            batches, rules, sales, _assignments, _history, _adjustments, _voided = [item.all() for item in db.execute.side_effect]
+            batches, rules, sales, _assignments, _history, _adjustments = [item.all() for item in db.execute.side_effect]
             first = batches[0]
             batches[0] = (*first[:4], "stable", 50, first[6])
             batches.append((SimpleNamespace(id=2, product_id=10, quantity=100, unit_cost=Decimal(10),
@@ -158,7 +158,7 @@ class ProvisionReportingTests(unittest.IsolatedAsyncioTestCase):
             rules.append(SimpleNamespace(product_id=10, product_type="stable", safe_stock_quantity=50,
                                          effective_date=date(2026, 10, 1)))
             return SimpleNamespace(execute=AsyncMock(side_effect=[result(batches), result(rules), result(sales),
-                                   result([]), result([]), result([]), result([])]),
+                                    result([]), result([]), result([])]),
                                    commit=AsyncMock(), info={})
 
         september_db, october_db = data(), data()

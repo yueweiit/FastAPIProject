@@ -43,10 +43,11 @@ async def _batches(db, product_id):
         .order_by(InventoryBatch.arrived_at, InventoryBatch.id))).scalars().all()
 
 
-async def _stock_basis(db, product_id, batches, day):
+async def _stock_basis(db, product_id, batches, day, *, count=None):
     product = await db.get(Product, product_id)
     balances = {}
-    basis = (await quantity_basis(db, [product], day, batch_balances=balances))[0]
+    basis = (await quantity_basis(db, [product], day, batch_balances=balances,
+                                 existing_counts={product_id: count} if count else None))[0]
     active = {batch.id: batch for batch in batches if batch.voided_at is None}
     quantity = sum(batch.remaining_quantity for batch in active.values())
     if (basis["system_quantity"] is None or quantity != basis["system_quantity"]
@@ -114,7 +115,7 @@ async def _plan_count(db, count, data, batches, stores, day):
     latest = (await latest_counts(db, [count.product_id], day)).get(count.product_id)
     if latest is None or latest.id != count.id:
         reject("inventory_adjustment_count_changed", "该商品已有新版盘点，请刷新后核对。")
-    basis, active = await _stock_basis(db, count.product_id, batches, day)
+    basis, active = await _stock_basis(db, count.product_id, batches, day, count=count)
     if not count_basis_matches(count, basis):
         reject("inventory_adjustment_count_changed", "账面库存已变化，请重新核对并保存盘点。")
     delta = count.actual_quantity - count.system_quantity

@@ -26,7 +26,7 @@
 | 盘点/跌价页签、批次及导出 | static/inventory-assessment.js | inventory.assessment/export_assessment；services/inventory_assessment.py | 既有日结/持有期间准备及库存盘点版本；services/inventory_export.py格式化 |
 | 确认盘点差异、调整记录、冲销 | static/inventory-adjustments.js | routers/inventory.py；services/inventory_adjustments.py | 调整单和批次余量同事务，services/inventory_adjustment_ledger.py供日结、准备回放及历史单据校验使用 |
 | 保存/查询盘点历史 | InventoryAssessment内save/history | inventory.save_stock_count/stock_counts；quantity_basis/latest_counts | inventory_stock_counts；按FIFO顺序锁批次重验数量，幂等/乐观版本/唯一约束 |
-| 历史逐批核对/权限入库 | 同一盘点页及Excel | inventory_activity.build_activity(batch_balances)、quantity_basis的入库事件、assessment_rows(include_voided_receipts) | 内部逐批余量和完整数量版本；viewer仅展示可见入库，抵消更正不能确认错误历史金额 |
+| 历史逐批核对和旧盘点兼容 | 同一盘点页及Excel | `quantity_basis`、`_replay_quantity_basis`、`_match_legacy_counts` | 账面与准备使用有效批次，历史盘点在账面数量及原凭据匹配时继续可用 |
 | 每日进出/三种视图 | inventory-workspace.js | inventory.daily、product_page、activity_data | inventory_activity.load_activity_sources/build_activity |
 | 顶部联想/按商品输入检索 | searchField、bindProductSearch → ProductSearch.bind、applyKeywordQuery、traceProduct | products.list_products；inventory.overview/daily/export(product_id) | product-search.js与销售共用候选20项/键盘/防抖，独立请求状态；精确ID、关键字查询、输入法、取消及会话隔离 |
 | 来源弹窗 | openDetail、loadDetail、closeDetail | inventory.movements | 分页FIFO、到货基数、更正及作废负调整 |
@@ -48,13 +48,13 @@
 
 2026-10-29另在正常登录的本地8010页面完成管理员录入、保存、刷新、三个历史版本及真实Excel下载，后端连接既有MySQL测试库；自建测试数据已清理并核对既有业务记录未变。结构状态、证据与未覆盖范围见[本地盘点核验](../../../PROJECT_RUNBOOK.md#库存盘点与跌价2026-10-29)，不以模拟API浏览器检查代替真实链路结论。
 
-审查回归另覆盖：后续跨批次+20/−20数量更正相互抵消、SKU数量相等但历史金额须置空；更正后日期和无关商品仍可显示已知值；零余量未来/作废批次不误判；admin/operator/viewer页面及Excel入库范围与原日结一致、隐藏异常入库不污染可见统计、盘点版本不因角色改变。两份真实浏览器页面验证保存期间实盘/备注/取消锁定，冲突及网络失败后恢复控件和保留输入、同键重试与退出后新表单隔离。
+盘点回归另覆盖跨批次数量更正互相抵消、作废前后时点的页面/Excel与跌价明细对账、实际出库引用作废批次的计提示警，以及各角色共用账面与盘点凭据。隔离测试验证旧凭据与账面相符时仍能预览调整。两份页面核对保存期间的锁定、冲突恢复和旧会话隔离。
 
-归属管理审查回归覆盖：待分配批次作废前后历史准备/转销保持未知及警示，创建人以外店铺、入库前/持有期/作废后边界；零成本待分配不污染损益，小额非零成本和未知比例单位保留待核对。两份页面模拟保存期间批次数20→21、末页21→20并回到第一页，分页按钮采用最新结果，失败恢复与旧会话隔离继续验证。
+归属管理审查回归覆盖：活动待分配批次的损益警示，以及作废后各店按有效批次重新计算。零成本待分配不污染损益，小额非零成本和未知比例单位保留待核对。两份页面模拟保存期间批次数20→21、末页21→20并回到第一页，分页按钮采用最新结果，失败恢复与旧会话隔离继续验证。
 
 相关测试为 [test_sales_rules.py](../../../tests/test_sales_rules.py)、[test_fifo_concurrency.py](../../../tests/test_fifo_concurrency.py)；真实验证脚本 [mysql_fifo_concurrency.py](../../../tests/mysql_fifo_concurrency.py) 会写测试库，需要独立运行授权。历史批次字段/创建人转移脚本见 [migrations/](../../../migrations/)，不得默认执行。
 
-作废回归见[test_batch_void.py](../../../tests/test_batch_void.py)及[batch_edit_page_checks.cjs](../../../tests/batch_edit_page_checks.cjs)：权限、原因、版本、日志、销售外键、FIFO/商品库存、销售利润待核对、已作废导出及两份页面；另验证旧DELETE对所有写角色返回410、不删记录，未出库批次作废同样留日志。页面覆盖作废成功后刷新仍在等待时退出/同账号重登，旧失败回调不得显示提示。销售前及未销售持有月份的费用待核对见[test_store_profit_loss_report.py](../../../tests/test_store_profit_loss_report.py)的VoidedHoldingPeriodTests。SQLite验证不替代InnoDB并发/生产DDL验证。
+作废回归见[test_batch_void.py](../../../tests/test_batch_void.py)及[batch_edit_page_checks.cjs](../../../tests/batch_edit_page_checks.cjs)：权限、原因、版本、日志、销售外键、FIFO/商品库存、销售利润待核对、已作废导出及两份页面；另验证旧DELETE对所有写角色返回410、不删记录，未出库批次作废同样留日志。页面覆盖作废成功后刷新仍在等待时退出/同账号重登，旧失败回调不得显示提示。动态损益排除作废批次、关联销售按发生期间待核对，见[test_store_profit_loss_report.py](../../../tests/test_store_profit_loss_report.py)的`VoidedBatchProfitLossTests`。SQLite验证不替代InnoDB并发/生产DDL验证。
 
 批次回归：`python -m unittest tests.test_batch_edit tests.test_batch_restatement -v`使用真实路由和隔离SQLite验证版本、权限、已售更正、金额及原子性；不证明InnoDB等待。`node tests/batch_edit_page_checks.cjs`覆盖两份页面的已售编辑入口、垃圾桶及旧删除函数移除、删除及旧接口错误提示、有效金额回填、数量下限、追溯模式、重复提交和错误保留；`node tests/batch_export_page_checks.cjs`覆盖选择/筛选导出、等待/失败提示、下载与会话切换；日期沿用page_interactions_checks.cjs。文案集中在[page-interactions.js](../../../static/page-interactions.js)的zh-CN字典。
 

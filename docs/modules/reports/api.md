@@ -39,7 +39,7 @@ product-line-profit已改按本地商品ID分组，不再读取产品线映射�
 
 日期参数来自 Query/Pydantic，实际业务规则见 [reports.py](../../../routers/reports.py)。没有独立 public accounting-period 路由。
 
-损益中的已作废批次待核对范围包括原销售期间及原归属店铺的历史持有期间。即使当月没有销售，持有期间的`inventory_impairment`和衍生利润仍返回null，并在warnings中说明，不能按0确认费用；本月、上月、年累计分别判断，区间与时区边界见[报表流程](workflow.md)。接口字段及旧版本payload保持兼容，本次不回填历史金额。
+店铺损益的动态跌价计提从入库日起排除已作废批次。实际销售引用作废批次时，包含该销售日期的本月、上月或本年累计将相关成本、跌价及利润返回`null`，并在`warnings`中提示。已保存版本仍按各自的归档数据读取。
 
 ## 存货明细金额契约
 

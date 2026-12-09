@@ -48,8 +48,7 @@ async def assessment(as_of: date | None = Query(None), keyword: str | None = Que
     as_of = assessment_date(as_of, user)
     products, total, page = await product_page(db, keyword, page, page_size, product_id)
     rows = await assessment_rows(db, products, as_of, sale_scope=_sale_store_scope(user),
-                                 store_id=user.store_id, full_scope=user.role == "admin",
-                                 include_voided_receipts=user.role != "viewer")
+                                 store_id=user.store_id, full_scope=user.role == "admin")
     return {"items": rows, "total": total, "page": page, "page_size": page_size, "as_of": as_of,
             "can_adjust": user.role == "admin" and as_of == business_today(),
             "scope": "global" if user.role == "admin" else "shared_current", "can_write": user.role in ("admin", "operator")}
@@ -168,8 +167,7 @@ async def export_assessment(as_of: date | None = Query(None), keyword: str | Non
     rows = []
     for offset in range(0, len(products), EXPORT_BATCH_SIZE):
         rows.extend(await assessment_rows(db, products[offset:offset + EXPORT_BATCH_SIZE], as_of,
-            sale_scope=_sale_store_scope(user), store_id=user.store_id, full_scope=user.role == "admin",
-            include_voided_receipts=user.role != "viewer"))
+            sale_scope=_sale_store_scope(user), store_id=user.store_id, full_scope=user.role == "admin"))
         if sum(len(row["batches"]) for row in rows) > 10000:
             raise HTTPException(422, detail={"code": "inventory_export_sources_too_large", "message": "导出批次较多，请缩小商品范围。"})
     scope = "global" if user.role == "admin" else "shared_current"

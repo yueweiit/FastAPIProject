@@ -14,6 +14,9 @@ from routers.products import delete_product
 from routers.auth import delete_user
 
 from models import BatchChangeLog, InventoryBatch, InventoryStockCount, Product, SaleCostDetail
+from routers.reports import _load_inventory_impairment_report_rows
+from services.inventory_activity import load_activity_sources
+from services.inventory_assessment import _replay_quantity_basis
 from tests import test_inventory_workspace as workspace
 
 
@@ -39,13 +42,14 @@ class AssessmentTests(unittest.IsolatedAsyncioTestCase):
     async def test_fields_batchs_and_valuation_reuse_global_rules(self):
         data=await self.page(keyword='SKU-1')
         row=self.row(data)
-        self.assertEqual((data['total'],row['month_inbound'],row['month_outbound'],row['system_quantity']),(1,150,30,70))
+        self.assertEqual((data['total'],row['month_inbound'],row['month_outbound'],row['system_quantity']),(1,100,30,70))
         self.assertEqual(Decimal(str(row['inventory_amount'])),700)
         self.assertEqual(Decimal(str(row['book_value'])),700)
         self.assertEqual(row['batches'][0]['age_days'],29)
         self.assertEqual(len(row['batches']),1)
         self.assertIsNone(row['count'])
-        self.assertIsNone(row['monthly_total_impairment_amount']) # 已作废批次历史持有费用不能填0
+        self.assertEqual(Decimal(str(row['monthly_total_impairment_amount'])), 2)
+        self.assertEqual(row['warnings'], [])
         self.assertTrue(set(self.queries)<={'SELECT'},self.queries)
 
     async def test_zero_count_negative_difference_snapshot_and_idempotence(self):
@@ -117,20 +121,20 @@ class AssessmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Decimal(str(current['inventory_amount'])),1260)
         self.assertNotIn('inventory_assessment_quantity_mismatch',current['warnings'])
 
-    async def test_viewer_receipts_exclude_voided_batches_without_changing_count_basis(self):
+    async def test_assessment_excludes_voided_receipts_across_roles_and_preserves_daily_audit(self):
         self.actor.id=7
         with patch('routers.inventory.business_today',return_value=date(2026,9,30)):
             original=self.row(await self.page())
             saved=await self.client.post('/inventory/stock-counts',json=self.payload(original,70,'stock-count-role-basis-0001'))
             self.assertEqual(saved.status_code,200,saved.text)
-            for role,expected in (('admin',150),('operator',150),('viewer',100)):
+            for role,daily_inbound in (('admin',150),('operator',150),('viewer',100)):
                 with self.subTest(role=role):
                     self.actor.role,self.actor.store_id=role,7
                     row=self.row(await self.page())
                     daily=await self.client.get('/inventory/daily?month=2026-09-01&product_id=1')
                     allowed=sum(day['inbound'] for day in daily.json()['items'][0]['days'])
-                    self.assertEqual(row['month_inbound'],expected)
-                    self.assertEqual(row['month_inbound'],allowed)
+                    self.assertEqual(row['month_inbound'],100)
+                    self.assertEqual(allowed,daily_inbound)
                     self.assertEqual(row['system_quantity'],70)
                     self.assertEqual(row['ledger_version'],original['ledger_version'])
                     self.assertFalse(row['count_basis_changed'])
@@ -140,10 +144,10 @@ class AssessmentTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(exported.status_code,200)
                     sheet=load_workbook(BytesIO(exported.content),data_only=True).active
                     values=next(r for r in sheet.iter_rows(values_only=True) if r[0]=='SKU-1')
-                    self.assertEqual(values[2],expected)
-                    self.assertEqual(sheet.cell(sheet.max_row,3).value,expected)
+                    self.assertEqual(values[2],100)
+                    self.assertEqual(sheet.cell(sheet.max_row,3).value,100)
 
-    async def test_hidden_untrusted_voided_receipt_does_not_mask_visible_viewer_inbound(self):
+    async def test_invalid_log_on_voided_receipt_does_not_mask_effective_stock(self):
         self.session.add(BatchChangeLog(batch_id=2,batch_no='B2',actor_id=7,actor_username='U7',
             actor_role='operator',before_values={'quantity':50},after_values={'quantity':60},created_at=datetime(2026,9,12)))
         self.session.commit()
@@ -151,7 +155,92 @@ class AssessmentTests(unittest.IsolatedAsyncioTestCase):
         with patch('routers.inventory.business_today',return_value=date(2026,9,30)):
             row=self.row(await self.page())
         self.assertEqual(row['month_inbound'],100)
-        self.assertIsNone(row['system_quantity']) # 内部全局数量异常仍不伪造账面数。
+        self.assertEqual(row['system_quantity'],70)
+        self.assertEqual(row['warnings'],[])
+
+    async def test_assessment_and_export_match_provision_totals_before_and_after_void(self):
+        self.actor.id = 7
+        old_batch = self.session.get(InventoryBatch, 2)
+        old_batch.voided_at = None
+        self.session.get(Product, 1).safe_stock_quantity = 0
+        self.session.commit()
+        original = self.row(await self.page(product_id=1))
+        saved = await self.client.post("/inventory/stock-counts", json=self.payload(original, 120))
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(saved.json()["system_quantity"], 120)
+        old_batch.voided_at = datetime(2026, 10, 14, 16)
+        self.session.commit()
+        self.session.info.clear()  # 模拟作废后重新查询的独立请求。
+        for cutoff in (date(2026, 9, 30), date(2026, 10, 31)):
+            with self.subTest(cutoff=cutoff):
+                row = self.row(await self.page(cutoff.isoformat(), product_id=1))
+                report_rows = await _load_inventory_impairment_report_rows(workspace.InventoryReadSession(self.session), cutoff)
+                batch, = [item for item in report_rows if item["product_id"] == 1]
+                expected = batch["monthly_total_impairment_amount"]
+                self.assertGreater(expected, 0)
+                self.assertEqual(row["system_quantity"], batch["quantity"])
+                self.assertEqual(row["system_quantity"], 70)
+                self.assertEqual(Decimal(str(row["monthly_total_impairment_amount"])), expected)
+                self.assertEqual(row["warnings"], [])
+                if cutoff.month == 9:
+                    self.assertEqual(row["count"]["system_quantity"], 120)
+                    self.assertTrue(row["count_basis_changed"])
+                response = await self.client.get("/inventory/assessment/export",
+                    params={"as_of": cutoff.isoformat(), "product_id": 1})
+                self.assertEqual(response.status_code, 200)
+                book = load_workbook(BytesIO(response.content), data_only=True)
+                self.assertEqual(book.active["E2"].value, 70)
+                self.assertEqual(Decimal(str(book.active["I2"].value)), expected)
+        daily = await self.client.get("/inventory/daily", params={"month": "2026-09-01", "product_id": 1})
+        self.assertEqual(daily.status_code, 200)
+        self.assertEqual(daily.json()["items"][0]["days"][-1]["closing_quantity"], 120)
+
+    async def test_sale_from_voided_batch_keeps_outbound_and_warns_only_in_sale_month(self):
+        self.add_sale(3, 2, 5, datetime(2026, 9, 12), 7)
+        self.session.get(InventoryBatch, 2).remaining_quantity -= 5
+        self.session.commit()
+        september = self.row(await self.page(product_id=1))
+        self.assertEqual(september["system_quantity"], 70)
+        self.assertEqual(september["month_outbound"], 35)
+        self.assertEqual(Decimal(str(september["inventory_amount"])), 700)
+        self.assertIsNone(september["monthly_total_impairment_amount"])
+        self.assertEqual(september["warnings"], ["inventory_assessment_voided_sale"])
+        october = self.row(await self.page("2026-10-31", product_id=1))
+        self.assertEqual(october["month_outbound"], 0)
+        self.assertEqual(Decimal(str(october["monthly_total_impairment_amount"])), 0)
+        self.assertEqual(october["warnings"], [])
+
+    async def test_legacy_count_can_be_adjusted_only_when_historical_and_effective_basis_agree(self):
+        day = date(2026, 9, 30)
+        product = self.session.get(Product, 1)
+        sources = await load_activity_sources(workspace.InventoryReadSession(self.session), [product.id],
+                                              day.replace(day=1), day)
+        legacy, = _replay_quantity_basis([product], day, sources, {})
+        count = InventoryStockCount(product_id=1, count_date=day, revision=1, created_by=7,
+            system_quantity=legacy["system_quantity"], actual_quantity=69,
+            ledger_version=legacy["ledger_version"], batch_basis_version=legacy["batch_basis_version"],
+            counted_at=datetime(2026, 9, 30, 10), request_key="assessment-legacy-voided-1")
+        self.session.add(count)
+        self.session.commit()
+        self.actor.id = 7
+        row = self.row(await self.page(product_id=1))
+        self.assertNotEqual(row["ledger_version"], count.ledger_version)
+        self.assertEqual(row["count"]["system_quantity"], 70)
+        self.assertFalse(row["count_basis_changed"])
+        self.assertFalse(any(key.startswith("_") for key in row))
+        with patch("services.inventory_adjustments.business_now", return_value=datetime(2026, 9, 30, 11)):
+            preview = await self.client.post(f"/inventory/stock-counts/{count.id}/adjustment-preview", json={})
+        self.assertEqual(preview.status_code, 200, preview.text)
+        self.assertEqual(preview.json()["quantity_delta"], -1)
+
+        count.batch_basis_version = "a" * 64
+        self.session.commit()
+        row = self.row(await self.page(product_id=1))
+        self.assertTrue(row["count_basis_changed"])
+        with patch("services.inventory_adjustments.business_now", return_value=datetime(2026, 9, 30, 11)):
+            rejected = await self.client.post(f"/inventory/stock-counts/{count.id}/adjustment-preview", json={})
+        self.assertEqual(rejected.status_code, 409, rejected.text)
+        self.assertEqual(rejected.json()["detail"]["code"], "inventory_adjustment_count_changed")
 
     async def test_zero_balances_of_future_or_voided_batches_do_not_mask_known_cost(self):
         self.session.add_all([
@@ -273,7 +362,7 @@ class AssessmentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.client.get('/inventory/assessment?as_of=2026-10-01')).status_code,422)
             self.assertEqual((await self.client.get('/inventory/assessment?as_of=0001-01-01')).status_code,422)
 
-    async def test_export_all_results_snapshot_values_text_safety_and_null_totals(self):
+    async def test_export_all_results_snapshot_values_text_safety_and_totals(self):
         self.actor.id=7
         row=self.row(await self.page())
         payload=self.payload(row,75);payload['note']='=SUM(1,2)'
@@ -287,7 +376,7 @@ class AssessmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([exported[c].value for c in (10,11,12)],[70,75,5])
         self.assertEqual(exported[16].data_type,'s')
         self.assertTrue(exported[16].value.startswith('=SUM'))
-        self.assertIsNone(book.active.cell(5,9).value)
+        self.assertEqual(book.active.cell(5,9).value,2)
         self.assertEqual(self.session.get(InventoryBatch,1).remaining_quantity,70)
 
     async def test_missing_schema_is_explicit_and_query_does_not_create_it(self):

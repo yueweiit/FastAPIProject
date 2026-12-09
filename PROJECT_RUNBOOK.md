@@ -112,7 +112,7 @@
 
 2026-10-29最新调整：商品界面/导入模板仅稳健、新品、不跌价三类，安全库存是稳健商品的独立字段；旧safe_stock/旧标签兼容为stable并保留数量，不批量改写规则历史。仅稳健扣安全库存后每日1%，新品全部库存0.5%，不跌价停止新增，90%上限及既有准备保留。归属管理新增`PUT /batches/{id}/impairment-stores`，只写归属与日志，复用行锁/内容版本；新入库允许待分配，不需新表或回填，沿用现有两张归属日规则表。加载routers/batches.py、schemas.py、batch_impairment_history/store_allocations、商品/准备公共服务与报表、inventory工作台/盘点脚本、新inventory-allocations.js静态路由及两份页面；本地8010由用户手动重启并刷新。本轮仅隔离回归/静态预览，未执行目标库DDL、业务写入或服务重启，生产仍须按授权发布。
 
-该归属管理的后续审查修复加载routers/reports.py、services/batch_store_allocations.py及static/inventory-allocations.js：作废待分配批次按历史持有期保留未知；按金额识别零成本和非零/未知准备影响；保存先恢复控件后刷新，避免旧分页状态覆盖新结果。回归覆盖零成本、微小非零成本、未知数量、历史/无关期间和跨店范围，以及两份页面20→21/21→20分页边界。无新API字段、数据库结构或历史回填，沿用已有中文警示；本轮隔离测试不代替真实MySQL并发或生产验收，未重启8010。
+该归属管理的后续审查修复加载routers/reports.py、services/batch_store_allocations.py及static/inventory-allocations.js：按金额识别活动待分配批次的零成本和非零或未知准备影响。店铺损益从入库日起排除作废批次；保存先恢复控件后刷新，避免旧分页状态覆盖新结果。回归覆盖零成本、微小非零成本、未知数量、作废前后和跨店范围，以及两份页面20→21/21→20分页边界。无新API字段、数据库结构或历史回填，沿用已有中文警示；本轮隔离测试不代替真实MySQL并发或生产验收，未重启8010。
 
 新增基础表batch_impairment_stores（batch_id/store_id复合主键、外键、店铺索引），不依赖财务增强开关，不自动回填旧批次。离线生成：`.\.venv\Scripts\python.exe migrations/add_batch_impairment_stores.py --write-sql output/batch_impairment_stores.sql`。脚本不连接数据库；2026-10-28经用户明确授权，仅在本地127.0.0.1:3309 / inventory_fifo_test新建该表，复合主键、外键/索引核验通过，新表0行，9张既有业务表记录数及校验值一致，证据位于output/batch-store-allocation/verification.json。没有回填数据、重启8010或部署生产。其他目标环境应先备份、核验父表INT/InnoDB、外键/字符集、权限及现存表结构，取得相应环境变更授权后建表，再统一加载models/schemas、batch_store_allocations、批次/报表/店铺路由、financial_versions、page-interactions及两份页面。启动会create_all且有其他写入，不能作为结构预检。回退应保留关联表/日志与旧版本，不删除业务数据。
 
@@ -207,7 +207,7 @@
 
 管理员或运营“强制删除”历史批次使用软作废；两者均可跨创建人作废共享批次。模型增加`inventory_batches.voided_at DATETIME NULL`、`voided_by INT NULL`、`void_reason VARCHAR(1000) NULL`。已售、成本补差和快照记录仍引用原批次，不做物理级联删除；原数量/剩余数量保留供审计，但FIFO、商品当前库存和动态存货不再计入它。原销售人民币利润、月度毛利以及原销售期间损益中的FIFO成本、存货跌价准备、销售转销改为待核对/留空，旧月度版本不覆盖。作废需管理员或运营角色、非空原因和当前edit_version，行锁内同事务写批次与action=void日志；批次字段落库并刷新后才生成日志及响应，确保时间和版本与数据库一致。重复/并发旧版本409。活动列表默认不显示，管理员和运营可用“查看已作废批次”读取/导出，日志仅管理员从统一入口查看；查看者无权作废或查看已作废批次。
 
-作废后的历史损益还要复核原归属店铺从入库次日至售完/作废日的持有费用，不能只覆盖销售月；本月、上月和年累计分别传播null及warnings，细则见[报表流程](docs/modules/reports/workflow.md)。此修复无需新增数据库列、不回填历史金额，回归见[test_store_profit_loss_report.py](tests/test_store_profit_loss_report.py)的VoidedHoldingPeriodTests。
+店铺损益及财务附件重算时，从入库日起排除已作废批次的计提。实际销售引用作废批次时，包含该销售日期的期间返回相关金额待核对。回归见[test_store_profit_loss_report.py](tests/test_store_profit_loss_report.py)的`VoidedBatchProfitLossTests`，计算口径见[报表流程](docs/modules/reports/workflow.md)。
 
 页面作废成功后刷新若失败，也须先核对会话版本，退出或重新登录后不显示旧提示。回归见[batch_edit_page_checks.cjs](tests/batch_edit_page_checks.cjs)，覆盖两份页面的退出及同账号重新登录场景。
 

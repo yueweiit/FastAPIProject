@@ -23,7 +23,7 @@ from schemas import StoreProfitLossUpdateRequest
 from tests.test_batch_edit import AsyncFacade
 
 
-class VoidedHoldingPeriodTests(unittest.IsolatedAsyncioTestCase):
+class VoidedBatchProfitLossTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.flag = patch.dict(os.environ, {"FIFO_FINANCIAL_CONTROLS_ENABLED": "0"})
         self.flag.start()
@@ -96,21 +96,26 @@ class VoidedHoldingPeriodTests(unittest.IsolatedAsyncioTestCase):
         self.session.expire_all()
         self.assertEqual(saved_values(), before)
 
-    async def test_voided_batch_keeps_presale_holding_month_pending_in_all_periods(self):
+    async def test_voided_receipt_is_removed_from_prior_accruals_and_preserves_valid_batch(self):
+        self.session.add(InventoryBatch(
+            id=21, product_id=10, user_id=1, batch_no="VALID-001",
+            quantity=5, remaining_quantity=5, unit_cost=Decimal("2"), purchase_price=Decimal("2"),
+            arrived_at=datetime(2026, 8, 1),
+        ))
+        self.session.commit()
         before = await self.values(date(2026, 8, 1))
-        self.assertEqual(before["inventory_impairment"]["current"], Decimal("6"))
+        self.assertEqual(before["inventory_impairment"]["current"], Decimal("9"))
         self.void()
         august = await self.values(date(2026, 8, 1))
-        self.assertIsNone(august["inventory_impairment"]["current"])
-        self.assertIsNone(august["inventory_impairment"]["ytd"])
-        self.assertEqual(august["inventory_impairment"]["previous"], Decimal(0))
+        self.assertEqual(august["inventory_impairment"],
+                         {"current": Decimal("3"), "previous": Decimal(0), "ytd": Decimal("3")})
         self.assertEqual(august["inventory_writeoff"]["current"], Decimal(0))
-        computed = _build_store_profit_loss_values(august, {})
-        self.assertIsNone(computed["net_profit"]["current"])
-        self.assertTrue(any("已作废批次" in warning and "持有" in warning
-                            for warning in august["_warnings"]))
+        self.assertEqual(_build_store_profit_loss_values(august, {})["net_profit"]["current"], Decimal("-3"))
+        self.assertEqual(august["_warnings"], [])
         september = await self.values(date(2026, 9, 1))
-        self.assertIsNone(september["inventory_impairment"]["previous"])
+        self.assertEqual(september["inventory_impairment"]["previous"], Decimal("3"))
+        self.assertIsNone(september["inventory_impairment"]["current"])
+        self.assertTrue(any("销售成本明细引用已作废批次" in warning for warning in september["_warnings"]))
         other = await self.values(date(2026, 8, 1), store_id=8)
         self.assertEqual(other["inventory_impairment"]["current"], Decimal(0))
         self.assertEqual(other["_warnings"], [])
@@ -130,26 +135,28 @@ class VoidedHoldingPeriodTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(january["inventory_impairment"],
                          {period: Decimal(0) for period in ("current", "previous", "ytd")})
 
-    async def test_no_sales_holdings_stop_at_void_business_day_including_month_boundary(self):
+    async def test_voided_unsold_batch_has_no_accrual_before_or_after_void(self):
         self.session.delete(self.session.get(SaleCostDetail, 40))
         self.session.delete(self.session.get(Sale, 30))
         self.session.get(InventoryBatch, 20).remaining_quantity = 10
-        # UTC 9月30日18时在现有核算时区为10月1日，不能提前一天结束。
+        # 上海业务日为10月1日，作废前后都按有效批次重新计算。
         self.void(datetime(2026, 9, 30, 18))
-        october = await self.values(date(2026, 10, 1))
-        self.assertIsNone(october["inventory_impairment"]["current"])
-        november = await self.values(date(2026, 11, 1))
-        self.assertEqual(november["inventory_impairment"]["current"], Decimal(0))
-        self.assertIsNone(november["inventory_impairment"]["previous"])
+        for month in (9, 10, 11):
+            values = await self.values(date(2026, month, 1))
+            self.assertEqual(values["inventory_impairment"],
+                             {period: Decimal(0) for period in ("current", "previous", "ytd")})
+            self.assertEqual(values["_warnings"], [])
 
-    async def test_arrival_day_zero_and_cross_year_comparisons_remain_separate(self):
-        self.session.get(InventoryBatch, 20).arrived_at = datetime(2025, 12, 31)
-        self.session.get(Sale, 30).sold_at = datetime(2026, 2, 1)
+    async def test_voided_batch_sale_from_previous_year_only_masks_comparison_period(self):
+        self.session.get(InventoryBatch, 20).arrived_at = datetime(2025, 12, 1)
+        self.session.get(Sale, 30).sold_at = datetime(2025, 12, 31, 12)
         self.void(datetime(2026, 3, 1))
         january = await self.values(date(2026, 1, 1))
-        self.assertEqual(january["inventory_impairment"]["previous"], Decimal(0))
-        self.assertIsNone(january["inventory_impairment"]["current"])
-        self.assertIsNone(january["inventory_impairment"]["ytd"])
+        self.assertEqual(january["inventory_impairment"]["current"], Decimal(0))
+        self.assertEqual(january["inventory_impairment"]["ytd"], Decimal(0))
+        self.assertIsNone(january["inventory_impairment"]["previous"])
+        self.assertEqual(len(january["_warnings"]), 1)
+        self.assertIn("上月有1条销售成本明细引用已作废批次", january["_warnings"][0])
 
 
 class _Result:

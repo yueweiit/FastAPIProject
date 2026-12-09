@@ -89,36 +89,33 @@ class BatchStoreAllocationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(values["inventory_impairment"]["current"])
             self.assertTrue(values["_warnings"])
 
-    async def test_voided_unassigned_batch_keeps_historical_unknown_for_unrelated_stores(self):
-        from routers.reports import _voided_inventory_holding_counts
-        response=await self.client.post('/batches',json={'product_id':1,'quantity':100,'total_amount':'1000','arrived_at':'2026-09-01T00:00:00'})
-        self.assertEqual(response.status_code,200,response.text)
-        row=response.json()
-        periods={'current':(date(2026,9,1),date(2026,9,3)),
-                 'previous':(date(2026,8,1),date(2026,9,1)),
-                 'ytd':(date(2026,1,1),date(2026,9,3))}
-        for owner in (7,8,9):
-            self.session.info.clear()
-            values=await _store_provision_financial_values(InventoryReadSession(self.session),owner,periods)
-            self.assertIsNone(values['inventory_impairment']['current'])
-            self.assertIsNone(values['inventory_writeoff']['current'])
-        voided=await self.client.post(f"/batches/{row['id']}/void",json={'edit_version':row['edit_version'],'reason':'regression'})
-        self.assertEqual(voided.status_code,200,voided.text)
-        self.session.get(InventoryBatch,row['id']).voided_at=datetime(2026,10,14,16) # 上海10/15
+    async def test_voided_unassigned_batch_restores_known_accruals_for_all_stores(self):
+        periods = {"current": (date(2026, 9, 1), date(2026, 9, 3)),
+                   "previous": (date(2026, 8, 1), date(2026, 9, 1)),
+                   "ytd": (date(2026, 1, 1), date(2026, 9, 3))}
+        baseline = {owner: await _store_provision_financial_values(
+            InventoryReadSession(self.session), owner, periods) for owner in (7, 8, 9)}
+        self.assertGreater(baseline[7]["inventory_impairment"]["current"], 0)
+        response = await self.client.post("/batches", json={
+            "product_id": 1, "quantity": 100, "total_amount": "1000", "arrived_at": "2026-09-01T00:00:00",
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        row = response.json()
+        self.session.info.clear()
+        for owner in baseline:
+            values = await _store_provision_financial_values(InventoryReadSession(self.session), owner, periods)
+            self.assertIsNone(values["inventory_impairment"]["current"])
+            self.assertIsNone(values["inventory_writeoff"]["current"])
+        voided = await self.client.post(f"/batches/{row['id']}/void", json={
+            "edit_version": row["edit_version"], "reason": "重复录入",
+        })
+        self.assertEqual(voided.status_code, 200, voided.text)
+        self.session.get(InventoryBatch, row["id"]).voided_at = datetime(2026, 10, 14, 16)
         self.session.commit()
-        for owner in (7,8,9):
-            self.session.info.clear()
-            values=await _store_provision_financial_values(InventoryReadSession(self.session),owner,periods)
-            self.assertIsNone(values['inventory_impairment']['current'])
-            self.assertIsNone(values['inventory_writeoff']['current'])
-            self.assertIsNone(values['inventory_impairment']['ytd'])
-            self.assertEqual(values['inventory_impairment']['previous'],0)
-            self.assertTrue(any('已作废批次' in value for value in values['_warnings']))
-            counts=await _voided_inventory_holding_counts(InventoryReadSession(self.session),owner,
-                {'before':(date(2026,8,1),date(2026,9,2)),
-                 'held':(date(2026,9,2),date(2026,9,3)),
-                 'after':(date(2026,10,16),date(2026,11,1))})
-            self.assertEqual(counts,{'before':0,'held':1,'after':0})
+        self.session.info.clear()
+        for owner, expected in baseline.items():
+            values = await _store_provision_financial_values(InventoryReadSession(self.session), owner, periods)
+            self.assertEqual(values, expected)
 
     async def test_zero_cost_pending_batch_keeps_known_zero_before_and_after_void(self):
         response=await self.client.post('/batches',json={'product_id':1,'quantity':100,'total_amount':'0','arrived_at':'2026-09-01T00:00:00'})
@@ -618,19 +615,23 @@ class BatchStoreAllocationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(log.before_values["impairment_store_history"]), 2)
         self.assertEqual(len(log.after_values["impairment_store_history"]), 1)
 
-    async def test_voided_holding_warning_follows_historical_effective_owners(self):
-        from routers.reports import _voided_inventory_holding_counts
+    async def test_voided_batch_is_excluded_for_both_previous_and_current_owners(self):
         await self.save([7])
         with patch("services.batch_impairment_history.business_today", return_value=date(2026, 10, 1)):
             await self.save([8], mode="from_change_date")
+        periods = _month_periods(date(2026, 10, 1))
+        db = InventoryReadSession(self.session)
+        for owner, period in ((7, "previous"), (8, "current")):
+            values = await _store_provision_financial_values(db, owner, periods)
+            self.assertGreater(values["inventory_impairment"][period], 0)
         batch = self.session.get(InventoryBatch, 1)
         batch.voided_at = datetime(2026, 10, 14, 16)  # 上海10/15
         self.session.commit()
-        periods = {"old": (date(2026, 9, 1), date(2026, 10, 1)),
-                   "new": (date(2026, 10, 1), date(2026, 11, 1))}
-        for owner, expected in ((7, {"old": 1, "new": 0}), (8, {"old": 0, "new": 1})):
-            counts = await _voided_inventory_holding_counts(InventoryReadSession(self.session), owner, periods)
-            self.assertEqual(counts, expected)
+        self.session.info.clear()
+        for owner in (7, 8):
+            values = await _store_provision_financial_values(db, owner, periods)
+            self.assertEqual(values["inventory_impairment"], {period: Decimal(0) for period in periods})
+            self.assertEqual(values["_warnings"], [])
 
     async def test_missing_original_owner_marks_transfer_unknown_in_report_and_excel(self):
         from routers.reports import _inventory_status

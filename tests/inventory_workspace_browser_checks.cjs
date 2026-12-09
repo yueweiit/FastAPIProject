@@ -523,8 +523,10 @@ async function main() {
             if (url.pathname === '/inventory/assessment') return fulfill({items:products.map(p=>({
                 product_id:p.id,sku:p.sku,name:p.name,as_of:url.searchParams.get('as_of'),system_quantity:stockOverrides.get(p.id)??p.stock_quantity,
                 month_inbound:100,month_outbound:20,average_unit_cost:p.id===4?null:10,inventory_amount:p.id===4?null:p.stock_quantity*10,
-                impairment_amount:p.id===4?null:10,monthly_total_impairment_amount:p.id===4?null:12,book_value:p.id===4?null:p.stock_quantity*10-10,
-                ledger_version:'a'.repeat(64),batch_basis_version:'b'.repeat(64),warnings:p.id===4?['inventory_assessment_quantity_mismatch']:[],count:countRecords.filter(r=>r.product_id===p.id).at(-1)||null,count_basis_changed:false,
+                impairment_amount:p.id===4?null:10,monthly_total_impairment_amount:p.id>=3?null:12,book_value:p.id===4?null:p.stock_quantity*10-10,
+                ledger_version:'a'.repeat(64),batch_basis_version:'b'.repeat(64),
+                warnings:p.id===4?['inventory_assessment_quantity_mismatch']:p.id===3?['inventory_assessment_voided_sale']:[],
+                count:countRecords.filter(r=>r.product_id===p.id).at(-1)||null,count_basis_changed:false,
                 batches:[{batch_no:'<BATCH>',arrived_at:'2026-09-01',age_days:29,quantity:p.id===4?null:p.stock_quantity,unit_cost:10,
                     impairment_amount:p.id===4?null:10,store_names:['<店铺A>'],store_allocations:[{store_name:'<店铺A>',impairment_amount:p.id===4?null:10}],note:'<script>unsafe</script>'}]
             })),total:4,page:1,page_size:20,can_write:role!=='viewer',scope:role==='admin'?'global':'shared_current',
@@ -1782,7 +1784,11 @@ async function main() {
             check(await page.locator('#inventory-workspace-root').isVisible(),false);
             check(await page.locator('#ia-body > tr').count(),4);
             check(await page.locator('#ia-body > tr').first().locator(':scope > td').count(),14);
-            check(await page.locator('#ia-body .tag-orange').getAttribute('title').then(value=>value.includes('逐批数量')),true);
+            const assessmentRows=page.locator('#ia-body > tr');
+            const mismatchRow=assessmentRows.filter({has:page.locator('[data-ia-batch="4"]')});
+            check(await mismatchRow.locator('.tag-orange').getAttribute('title').then(value=>value.includes('逐批数量')),true);
+            const voidedSaleRow=assessmentRows.filter({has:page.locator('[data-ia-batch="3"]')});
+            check(await voidedSaleRow.locator('.tag-orange').getAttribute('title'),'本月存在引用作废批次的出库，本月计提总额待核对。');
             check(await page.locator('#ia-total td').nth(5).innerText(),'待核对');
             const countButton=await page.locator('[data-ia-edit="1"]').boundingBox();
             check(countButton.x+countButton.width<=1440,true);

@@ -10,9 +10,10 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError, ProgrammingError
 
 from models import InventoryBatch, InventoryStockCount, Sale, SaleCostDetail
-from services.inventory_activity import load_activity_sources, build_activity, activity_rows, local_audit_time
+from services.inventory_activity import load_activity_sources, build_activity, activity_rows
 from services.inventory_adjustment_ledger import count_adjustment_statuses
 from services.inventory_provision_data import load_inventory_provision_data
+from services.sales_classification import inventory_sales_condition
 from services.batch_impairment_history import rule_at
 from services.batch_store_allocations import allocated_provision_balance
 
@@ -33,9 +34,12 @@ def count_value(row, adjustment=None):
 
 
 def count_basis_matches(count, basis):
+    if count.system_quantity != basis["system_quantity"]:
+        return False
+    if "_compatible_count_id" in basis and basis["_compatible_count_id"] == count.id:
+        return True
     return (count.ledger_version == basis["ledger_version"]
-            and count.batch_basis_version == basis["batch_basis_version"]
-            and count.system_quantity == basis["system_quantity"])
+            and count.batch_basis_version == basis["batch_basis_version"])
 
 
 async def latest_counts(db, product_ids, count_date):
@@ -52,36 +56,22 @@ async def latest_counts(db, product_ids, count_date):
     return {row.product_id: row for row in rows}
 
 
-async def quantity_basis(db, products, as_of, *, batch_balances=None, include_voided_receipts=True):
-    if batch_balances is None:
-        batch_balances = {}
+def _replay_quantity_basis(products, as_of, sources, batch_balances):
     start = as_of.replace(day=1)
-    batches, changes, sales, totals_rows, adjustment_lines = await load_activity_sources(
-        db, [p.id for p in products], start, as_of)
-    activity, events = build_activity(batches, changes, sales, totals_rows, start, as_of,
+    batches, changes, sales, totals, adjustment_lines = sources
+    activity, events = build_activity(batches, changes, sales, totals, start, as_of,
         full_scope=True, batch_balances=batch_balances, adjustment_lines=adjustment_lines)
     rows = activity_rows(products, activity, start, as_of, full_scope=True)
-    visible_batches = {batch.id for batch in batches if include_voided_receipts or not batch.voided_at}
     receipts = defaultdict(list)
     for event in events:
-        if event["kind"] == "inbound" and event["batch_id"] in visible_batches:
+        if event["kind"] == "inbound":
             receipts[event["product_id"]].append(event["quantity"])
-    totals = {total.batch_id: total for total in totals_rows}
     batch_facts = defaultdict(list)
-    voided_products = set()
     for batch in batches:
         if batch.arrived_at.date() <= as_of:
             balance = batch_balances.get(batch.product_id, {}).get(batch.id)
             batch_facts[batch.product_id].append((batch.id, batch.arrived_at, balance))
-        if not batch.voided_at or batch.arrived_at.date() > as_of:
-            continue
-        void_day = local_audit_time(batch.voided_at).date()
-        total = totals.get(batch.id)
-        sold_before = bool(total and total.quantity >= batch.quantity and total.last_sale.date() < start)
-        if void_day >= start and void_day > batch.arrived_at.date() and not sold_before:
-            voided_products.add(batch.product_id)
     for row in rows:
-        row["voided_holding_history"] = row["product_id"] in voided_products
         row["system_quantity"] = row["days"][-1]["closing_quantity"]
         # 只固定截至盘点日的数量事实；以后正常销售不能使旧盘点虚假失效。
         basis = {"product_id": row["product_id"], "as_of": as_of, "days": row["days"],
@@ -89,15 +79,58 @@ async def quantity_basis(db, products, as_of, *, batch_balances=None, include_vo
         row["ledger_version"] = sha256(json.dumps(basis, default=str, sort_keys=True).encode()).hexdigest()
         facts = sorted(batch_facts[row["product_id"]])
         row["batch_basis_version"] = sha256(json.dumps(facts, default=str).encode()).hexdigest()
-        # 展示入库按角色过滤；内部账面/版本仍来自完整事实，不能因查看权限而变更。
         row["month_inbound"] = known_sum(receipts[row["product_id"]])
     return rows
 
 
-async def assessment_rows(db, products, as_of, *, sale_scope=None, store_id=None, full_scope=True, include_voided_receipts=True):
-    batch_balances = {}
-    rows = await quantity_basis(db, products, as_of, batch_balances=batch_balances,
-                                include_voided_receipts=include_voided_receipts)
+def _match_legacy_counts(rows, products, as_of, sources, existing_counts, affected_products):
+    # 旧凭据仅在两个历史摘要都匹配且有效账面数相同时可继续使用。
+    candidates = {}
+    for row in rows:
+        product_id = row["product_id"]
+        count = existing_counts.get(product_id)
+        if (count and count.batch_basis_version and product_id in affected_products
+                and count.system_quantity == row["system_quantity"] and not count_basis_matches(count, row)):
+            candidates[product_id] = row
+    if not candidates:
+        return
+    legacy_products = [product for product in products if product.id in candidates]
+    legacy_batches = [batch for batch in sources[0] if batch.product_id in candidates]
+    legacy_rows = _replay_quantity_basis(legacy_products, as_of, (legacy_batches, *sources[1:]), {})
+    for legacy in legacy_rows:
+        product_id = legacy["product_id"]
+        count = existing_counts[product_id]
+        if count_basis_matches(count, legacy):
+            candidates[product_id]["_compatible_count_id"] = count.id
+
+
+async def quantity_basis(db, products, as_of, *, batch_balances=None, existing_counts=None):
+    if batch_balances is None:
+        batch_balances = {}
+    sources = await load_activity_sources(db, [p.id for p in products], as_of.replace(day=1), as_of)
+    batches, _changes, sales, _totals, _adjustments = sources
+    valid_batches = [batch for batch in batches if batch.voided_at is None]
+    rows = _replay_quantity_basis(products, as_of, (valid_batches, *sources[1:]), batch_balances)
+    voided = {batch.id: batch.product_id for batch in batches if batch.voided_at is not None}
+    if voided and existing_counts:
+        _match_legacy_counts(rows, products, as_of, sources, existing_counts, set(voided.values()))
+
+    # 实际出库数量用于展示，引用作废来源时单独提示核对。
+    batch_products = {batch.id: batch.product_id for batch in batches}
+    month_outbound = defaultdict(int)
+    voided_sales = set()
+    for sale in sales:
+        product_id = batch_products[sale.batch_id]
+        month_outbound[product_id] += int(sale.quantity)
+        if sale.batch_id in voided:
+            voided_sales.add(product_id)
+    for row in rows:
+        row["month_outbound"] = month_outbound[row["product_id"]]
+        row["_voided_sale_in_month"] = row["product_id"] in voided_sales
+    return rows
+
+
+async def assessment_rows(db, products, as_of, *, sale_scope=None, store_id=None, full_scope=True):
     ids = [p.id for p in products]
     source_count = await db.scalar(select(func.count()).select_from(SaleCostDetail)
         .join(InventoryBatch, InventoryBatch.id == SaleCostDetail.batch_id).join(Sale, Sale.id == SaleCostDetail.sale_id)
@@ -106,6 +139,9 @@ async def assessment_rows(db, products, as_of, *, sale_scope=None, store_id=None
         raise HTTPException(422, detail={"code": "inventory_sources_too_large", "message": "历史出库较多，请缩小商品范围后查询。"})
     counts = await latest_counts(db, ids, as_of)
     adjustments = await count_adjustment_statuses(db, [count.id for count in counts.values()])
+    batch_balances = {}
+    rows = await quantity_basis(db, products, as_of, batch_balances=batch_balances,
+                                existing_counts=counts)
     batch_rows, _sales, replay = await load_inventory_provision_data(db, as_of, product_ids=ids)
     details = defaultdict(list)
     for batch, _sku, _name, _store, _kind, _safe, _owner in batch_rows:
@@ -131,7 +167,6 @@ async def assessment_rows(db, products, as_of, *, sale_scope=None, store_id=None
                     {"store_id": None, "store_name": "待分配", "impairment_amount": None}]
     own_outbound = {}
     if not full_scope:
-        from services.sales_classification import inventory_sales_condition
         own_outbound = dict((await db.execute(select(Sale.product_id, func.sum(SaleCostDetail.quantity))
             .join(SaleCostDetail, SaleCostDetail.sale_id == Sale.id)
             .where(Sale.product_id.in_(ids), inventory_sales_condition(), sale_scope, Sale.sold_at >= datetime.combine(as_of.replace(day=1), time.min),
@@ -156,7 +191,7 @@ async def assessment_rows(db, products, as_of, *, sale_scope=None, store_id=None
                     owner["impairment_amount"] = None
                 batch["note"] += "；逐批数量日结与准备回放不一致，金额待核对"
         row.update({"as_of": as_of, "batches": batches,
-            "month_outbound": known_sum(day["outbound"] for day in row["days"]) if full_scope else own_outbound.get(product_id, 0),
+            "month_outbound": row["month_outbound"] if full_scope else own_outbound.get(product_id, 0),
             "inventory_amount": None if inconsistent else known_sum(b["inventory_amount"] for b in batches),
             "impairment_amount": None if inconsistent else known_sum(b["impairment_amount"] for b in batches),
             "monthly_total_impairment_amount": None if inconsistent else known_sum(b["monthly_total_impairment_amount"] for b in batches),
@@ -169,8 +204,9 @@ async def assessment_rows(db, products, as_of, *, sale_scope=None, store_id=None
         adjustment = adjustments.get(count.id) if count else None
         row["count"] = count_value(count, adjustment) if count else None
         row["count_basis_changed"] = bool(count and adjustment is None and not count_basis_matches(count, row))
-        if row.pop("voided_holding_history"):
+        if row.pop("_voided_sale_in_month"):
             row["monthly_total_impairment_amount"] = None
-            row["warnings"] = [*row["warnings"], "inventory_assessment_voided_history"]
+            row["warnings"] = [*row["warnings"], "inventory_assessment_voided_sale"]
+        row.pop("_compatible_count_id", None)
         row.pop("days", None)  # 运营仅可看今日余额，不泄露全局历史日结。
     return rows

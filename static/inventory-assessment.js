@@ -26,7 +26,7 @@
         inventory_count_untrusted:'库存流水待核对，无法保存可信的盘点差异。',
         inventory_count_date_restricted:'历史全量盘点仅管理员可查看和录入。',
         inventory_future_date:'不能查看未来日期。', inventory_export_empty:'没有符合条件的商品可导出。',
-        inventory_assessment_voided_history:'存在本月历史持有的已作废批次，计提总额待核对。',
+        inventory_assessment_voided_sale:'本月存在引用作废批次的出库，本月计提总额待核对。',
         inventory_assessment_quantity_mismatch:'逐批数量日结与准备回放不一致，相关成本及跌价待核对。',
         inventory_date_invalid:'请选择1900年及以后的有效日期。',
     }};

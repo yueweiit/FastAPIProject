@@ -76,4 +76,4 @@ EIMS 采用授权码 + PKCE S256，RS256 ID Token 验签并校验 issuer/audienc
 
 `/financial-control`除config外须显式启用。读取财务按店铺；admin可选店铺，operator/viewer只能绑定店铺；成本调整列表沿用共享库存例外。写入admin/operator，成本operator仅自己的批次，费用确认/反向仅admin，审计查询仅admin。其余版本保存、分类、回款/反向及来源选择允许绑定店铺operator；viewer只读。版本获取/比较/导出也逐次检查当前店铺权限。详见[财务API](../modules/financial-control/api.md)。
 
-盘点页及其Excel的本月入库同样保留viewer排除已作废批次的限制，管理员/运营范围不变；完整数量事实仅用于内部账面及版本核验，不作为viewer的可见入库统计。
+盘点页及其 Excel 的本月入库按有效批次统计。管理员读取全量实际出库，运营与查看者按绑定店铺读取实际出库。共享账面和盘点版本采用同一有效批次范围。每日进出和来源明细继续按原角色权限展示历史作废流水。

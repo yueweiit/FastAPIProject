@@ -15,7 +15,7 @@ MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 STATUS_NAMES = {"normal": "正常", "low": "低于安全库存", "zero": "无库存", "pending": "待核对"}
 WARNING_MESSAGES = {
     "inventory_assessment_quantity_mismatch": "逐批数量日结与准备回放不一致，相关成本及跌价待核对。",
-    "inventory_assessment_voided_history": "存在本月历史持有的已作废批次，本月计提总额待核对。",
+    "inventory_assessment_voided_sale": "本月存在引用作废批次的出库，本月计提总额待核对。",
     "inventory_history_inconsistent": "批次数量、销售明细或更正记录不一致，相关日结待核对。",
     "inventory_arrival_restatement": "存在入库日期更正，按当前入库日期重算。",
     "inventory_scope_restricted": "入库按可见批次，出库仅含绑定店铺；全量期初、调整和期末不展示。",
