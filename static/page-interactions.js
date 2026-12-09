@@ -147,7 +147,7 @@
         batchImpairmentOldServer: '当前服务尚不支持按修改日生效，仅可从入库日更正。',
         batchImpairmentHistory: '已有生效记录：',
         provisionTransferIn: '本月准备转入(元)', provisionTransferOut: '本月准备转出(元)',
-        provisionEquation: '期初准备 + 本月计提总额 − 本月销售转销 + 准备转入 − 准备转出 = 期末准备；账面价值 = 现存库存成本金额 − 期末累计跌价准备。准备转移不计入费用；入库当天0天，销售当天先计提再转销。',
+        provisionEquation: '期初准备 + 本月计提总额 − 本月销售转销 + 准备转入 − 准备转出 − 盘点调整净转出准备 = 期末准备。账面价值 = 现存库存成本金额 − 期末累计跌价准备。盘点调整的准备金额见批次比较说明。入库当天0天，销售当天先计提再转销。',
         batchImpairmentLoading: '正在加载归属店铺…', batchImpairmentFailed: '归属店铺加载失败，请刷新批次列表后重试。',
         batchImpairmentInactive: '（已停用）',
         batchImpairmentInvalid: '请选择存在且启用的跌价归属店铺。',

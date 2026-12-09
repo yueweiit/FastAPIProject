@@ -72,7 +72,7 @@ def saved_components(entry):
 
 
 async def retry_pending(db, user, data, *, preview=False):
-    from routers.sales import (_allocate_available_stock, _order_no,
+    from routers.sales import (_allocate_stock_with_adjustments, _order_no,
         _order_settlement_only_reason, _resolve_product_components, _write_candidate_sales)
     from services.fifo import lock_fifo_batches
     context = {"kind": "pending", "user": user.id, "request": sales_preview.digest(data.model_dump(exclude={"preview_token"}, mode="json"))}
@@ -236,7 +236,7 @@ async def retry_pending(db, user, data, *, preview=False):
         if candidate["is_inventory_sale"] and (candidate["order_no"] in existing or orders[candidate["order_no"]] > 1):
             candidate["mapping_error"] = "销售订单已存在或同一订单有多条待确认来源，请核对重复记录。"
             candidate["is_inventory_sale"] = False
-    _allocate_available_stock(candidates, {}, batches=batches)
+    await _allocate_stock_with_adjustments(db, candidates, required, batches, lock=not preview)
     plan = {"rows": sales_preview.candidate_rows(candidates), "skipped": results,
             "sources": sales_preview.digest([(e.id, e.raw_data, e.quantity, e.net_product_sales, e.settlement_total, e.mapping_status) for e in entries])}
     if data.save_mapping and candidates:

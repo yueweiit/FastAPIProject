@@ -510,9 +510,43 @@ class InventoryCountCreate(BaseModel):
     count_date: date
     actual_quantity: int = Field(ge=0, le=2147483647, strict=True)
     ledger_version: str = Field(pattern=r"^[a-f0-9]{64}$")
+    batch_basis_version: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     previous_id: int | None = Field(default=None, gt=0)
     request_key: str = Field(min_length=16, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
     note: str = Field(default="", max_length=1000)
+
+
+class InventoryLossAllocation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    batch_id: int = Field(gt=0, strict=True)
+    quantity: int = Field(gt=0, le=2147483647, strict=True)
+
+
+class InventoryAdjustmentPlan(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    loss_allocations: list[InventoryLossAllocation] | None = Field(default=None, min_length=1, max_length=10000)
+    unit_cost: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=4)
+    cost_reference: str = Field(default="", max_length=1000)
+    impairment_store_ids: list[int] = Field(default_factory=list, max_length=100)
+
+    @field_validator("impairment_store_ids")
+    @classmethod
+    def positive_store_ids(cls, value):
+        if any(store_id <= 0 for store_id in value):
+            raise ValueError("跌价归属店铺ID必须为正数")
+        return sorted(set(value))
+
+
+class InventoryAdjustmentConfirm(InventoryAdjustmentPlan):
+    preview_version: str = Field(pattern=r"^[a-f0-9]{64}$")
+    documents_checked: Literal[True]
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+class InventoryAdjustmentReverse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    preview_version: str = Field(pattern=r"^[a-f0-9]{64}$")
+    reason: str = Field(min_length=1, max_length=1000)
 
 
 class SalePageResponse(BaseModel):

@@ -24,6 +24,8 @@ from services.batch_edits import freeze_cost_basis, restate_costs
 from services.batch_store_allocations import (AssignedBatch, batch_default_stores, load_batch_store_allocations,
                                               lock_edit_stores, replace_stores, validate_stores, with_batch_default_store)
 from services.batch_impairment_history import business_today, load_rules, save_change, initialize_unassigned
+from services.inventory_adjustment_ledger import (batch_adjustment_lines, business_now, is_gain_receipt,
+    lock_inventory_count_batches, require_after_adjustment)
 
 from services.business_audit import BusinessAuditRoute
 
@@ -96,11 +98,13 @@ async def create_batch(
     purchase_price, total_amount = _resolve_purchase_values(data)
     unit_cost = _calc_unit_cost(purchase_price, data.quantity, data.shipping_cost, data.last_mile_cost, data.other_cost)
 
-    arrived = data.arrived_at or datetime.now()
+    arrived = data.arrived_at or business_now()
     prefix = f"LatinGo{arrived.strftime('%Y%m%d')}"
 
     for attempt in range(3):
         stores = await validate_stores(db, data.impairment_store_ids, required=False)
+        await lock_inventory_count_batches(db, data.product_id)
+        await require_after_adjustment(db, data.product_id, arrived)
         batch_no = await _next_batch_no(db, prefix)
         batch = InventoryBatch(
             product_id=data.product_id,
@@ -184,12 +188,20 @@ async def update_batch(
     sales = (await db.execute(select(SaleCostDetail.quantity, Sale.sold_at).join(
         Sale, Sale.id == SaleCostDetail.sale_id).where(SaleCostDetail.batch_id == batch_id)
         .order_by(SaleCostDetail.id).with_for_update())).all()
-    if sum(row.quantity for row in sales) != consumed:
-        raise HTTPException(409, detail={"code": "batch_quantity_inconsistent", "message": "批次余量与销售明细不一致，请先核对库存流水。"})
+    adjustments = await batch_adjustment_lines(db, batch_id)
+    net_adjustment = sum(line.quantity_delta for line, document in adjustments if not is_gain_receipt(line, document))
+    if sum(row.quantity for row in sales) != consumed + net_adjustment:
+        raise HTTPException(409, detail={"code": "batch_quantity_inconsistent", "message": "批次余量与出入库及调整明细不一致，请先核对库存流水。"})
     if data.quantity < consumed:
         raise HTTPException(409, detail={"code": "batch_quantity_below_sold", "sold_quantity": consumed,
             "message": f"入库数量不能小于已出库数量（{consumed}）。"})
     arrived = data.arrived_at or batch.arrived_at
+    if adjustments and (arrived != batch.arrived_at or data.quantity != batch.quantity):
+        raise HTTPException(409, detail={"code": "inventory_adjustment_batch_referenced",
+            "message": "该批次已有盘点调整记录，请通过盘点调整单处理数量差异。"})
+    if arrived != batch.arrived_at:
+        earlier = min(arrived.replace(tzinfo=None), batch.arrived_at.replace(tzinfo=None))
+        await require_after_adjustment(db, batch.product_id, earlier)
 
     before = _batch_change_values(batch, layers, stores, history)
     if "impairment_store_ids" in data.model_fields_set:
@@ -223,7 +235,7 @@ async def update_batch(
     if data.quantity != batch.quantity:
         changed_categories = set(target)
     changed = bool(changed_categories)
-    protected = consumed > 0 or bool(layers) or batch.cost_basis is not None
+    protected = consumed > 0 or bool(layers) or batch.cost_basis is not None or bool(adjustments)
     if protected and changed and not financial_controls_enabled():
         raise HTTPException(503, detail={"code": "batch_cost_controls_required",
             "message": "已出库批次修改数量或成本需要先准备财务结构并启用成本追溯功能；单号等资料仍可修改。"})
@@ -351,6 +363,10 @@ async def void_batch(
     if data.edit_version != AssignedBatch(AdjustedBatch(batch, layers), stores, history).edit_version:
         raise HTTPException(status_code=409, detail={"code": "batch_edit_conflict",
             "message": "批次或成本来源已改变，请刷新后核对再作废。"})
+    if await batch_adjustment_lines(db, batch_id):
+        raise HTTPException(409, detail={"code": "inventory_adjustment_batch_referenced",
+            "message": "该批次关联盘点调整单，请在调整记录中复核和冲销。"})
+    await require_after_adjustment(db, batch.product_id, batch.arrived_at)
     before = _batch_change_values(batch, layers, stores, history)
     batch.voided_at = datetime.now(timezone.utc).replace(tzinfo=None)
     batch.voided_by = user.id

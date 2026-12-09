@@ -4,7 +4,7 @@ from datetime import datetime
 from decimal import Decimal
 from types import SimpleNamespace
 
-from models import Sale, SaleCostDetail
+from models import InventoryAdjustment, InventoryAdjustmentLine, InventoryBatch, Sale, SaleCostDetail, Store
 from services.fifo import InsufficientStockError, fifo_sell
 
 
@@ -36,12 +36,17 @@ class _Session:
         self.locked = False
 
     async def execute(self, statement):
-        if [table.name for table in statement.get_final_froms()] == ['stores']:
+        model = statement.column_descriptions[0]["entity"]
+        if model in (InventoryAdjustment, InventoryAdjustmentLine):
+            assert self.locked and statement._for_update_arg.read
+            return _Rows([])
+        if model is Store:
             # 店铺共享锁彼此兼容；不能把它模拟成同一把库存排他锁。
             assert statement._for_update_arg is not None and statement._for_update_arg.read
             return _Rows([SimpleNamespace(id=7, is_active=True)])
         # Model a MySQL locking read: the second session sees the committed
         # quantity only after the first session finishes its transaction.
+        assert model is InventoryBatch
         if statement._for_update_arg is not None:
             await self.inventory.lock.acquire()
             self.locked = True

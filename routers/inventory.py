@@ -1,4 +1,4 @@
-"""库存工作台；独立保存盘点对照，批次/FIFO数量不由盘点记录改写。"""
+"""库存工作台、盘点记录与调整。"""
 
 from datetime import date, datetime, time, timedelta
 from typing import Literal
@@ -8,12 +8,15 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from auth import RequireAnyRole, RequireOperator
+from auth import RequireAdmin, RequireAnyRole, RequireOperator
 from database import get_db
 from models import InventoryBatch, InventoryStockCount, Product, Sale, SaleCostDetail, User
-from schemas import InventoryCountCreate
+from schemas import InventoryAdjustmentConfirm, InventoryAdjustmentPlan, InventoryAdjustmentReverse, InventoryCountCreate
 from sqlalchemy.exc import IntegrityError
 from services.inventory_assessment import assessment_rows, quantity_basis, latest_counts, count_value
+from services.inventory_adjustment_ledger import business_now, count_adjustment_statuses, lock_inventory_count_batches
+from services.inventory_adjustments import (adjustment_detail, adjustment_page, confirm_count_adjustment,
+    preview_adjustment_reversal, preview_count_adjustment, reverse_adjustment)
 from routers.products import _product_summary_from_row, _product_summary_stmt, list_products
 from routers.sales import _sale_store_scope
 from services.inventory_activity import activity_rows, build_activity, business_today, load_activity_sources, month_bounds
@@ -48,6 +51,7 @@ async def assessment(as_of: date | None = Query(None), keyword: str | None = Que
                                  store_id=user.store_id, full_scope=user.role == "admin",
                                  include_voided_receipts=user.role != "viewer")
     return {"items": rows, "total": total, "page": page, "page_size": page_size, "as_of": as_of,
+            "can_adjust": user.role == "admin" and as_of == business_today(),
             "scope": "global" if user.role == "admin" else "shared_current", "can_write": user.role in ("admin", "operator")}
 
 
@@ -62,7 +66,9 @@ async def stock_counts(product_id: int = Query(..., gt=0), count_date: date = Qu
     page = min(page, max(1, (total + page_size - 1) // page_size))
     rows = (await db.execute(select(InventoryStockCount).where(*filters).order_by(InventoryStockCount.id.desc())
                             .offset((page - 1) * page_size).limit(page_size))).scalars().all()
-    return {"items": [count_value(row) for row in rows], "total": total, "page": page, "page_size": page_size}
+    adjustments = await count_adjustment_statuses(db, [row.id for row in rows])
+    return {"items": [count_value(row, adjustments.get(row.id)) for row in rows],
+            "total": total, "page": page, "page_size": page_size}
 
 
 @router.post("/stock-counts")
@@ -71,27 +77,27 @@ async def save_stock_count(data: InventoryCountCreate, db: AsyncSession = Depend
     actor_id = user.id
     await db.rollback()  # 清除认证读取可能建立的RR快照，下面锁后建立新的事实快照。
     # 与FIFO同向锁批次，含零余量/作废批次用于历史核验；不反向锁商品/用户。
-    await db.execute(select(InventoryBatch).where(InventoryBatch.product_id == data.product_id)
-        .order_by(InventoryBatch.product_id, InventoryBatch.arrived_at, InventoryBatch.id)
-        .with_for_update().execution_options(populate_existing=True))
+    await lock_inventory_count_batches(db, data.product_id)
+    now = business_now()
     product = await db.get(Product, data.product_id)
     if product is None:
         raise HTTPException(404, detail={"code": "inventory_product_missing", "message": "商品不存在，请刷新列表。"})
     previous = (await latest_counts(db, [product.id], data.count_date)).get(product.id)
     existing = await db.scalar(select(InventoryStockCount).where(InventoryStockCount.request_key == data.request_key))
     if existing:
-        if (existing.created_by, existing.product_id, existing.count_date, existing.actual_quantity, existing.note, existing.ledger_version) == (
-            actor_id, data.product_id, data.count_date, data.actual_quantity, data.note.strip(), data.ledger_version):
+        if same_count_request(existing, data, actor_id):
             return count_value(existing)
         raise HTTPException(409, detail={"code": "inventory_count_conflict", "message": "盘点请求已使用，请刷新后重新填写。"})
     basis = (await quantity_basis(db, [product], data.count_date))[0]
     if basis["system_quantity"] is None:
         raise HTTPException(409, detail={"code": "inventory_count_untrusted", "message": "库存流水待核对，无法保存可信的盘点差异。"})
-    if basis["ledger_version"] != data.ledger_version or (previous.id if previous else None) != data.previous_id:
+    if (basis["ledger_version"] != data.ledger_version or (previous.id if previous else None) != data.previous_id
+            or (data.batch_basis_version is not None and data.batch_basis_version != basis["batch_basis_version"])):
         raise HTTPException(409, detail={"code": "inventory_count_conflict", "message": "库存或盘点版本已变化，请刷新后核对再保存。"})
     row = InventoryStockCount(product_id=data.product_id, count_date=data.count_date,
         revision=previous.revision + 1 if previous else 1, system_quantity=basis["system_quantity"],
         actual_quantity=data.actual_quantity, ledger_version=data.ledger_version, request_key=data.request_key,
+        batch_basis_version=basis["batch_basis_version"], counted_at=now if now.date() == data.count_date else None,
         note=data.note.strip(), created_by=actor_id)
     db.add(row)
     try:
@@ -99,12 +105,54 @@ async def save_stock_count(data: InventoryCountCreate, db: AsyncSession = Depend
     except IntegrityError as error:
         await db.rollback()
         existing = await db.scalar(select(InventoryStockCount).where(InventoryStockCount.request_key == data.request_key))
-        if existing and (existing.created_by, existing.product_id, existing.count_date, existing.actual_quantity, existing.note, existing.ledger_version) == (
-            actor_id, data.product_id, data.count_date, data.actual_quantity, data.note.strip(), data.ledger_version):
+        if existing and same_count_request(existing, data, actor_id):
             return count_value(existing)
         raise HTTPException(409, detail={"code": "inventory_count_conflict", "message": "已有盘点保存，请刷新后核对再保存。"}) from error
     await db.refresh(row)
     return count_value(row)
+
+
+def same_count_request(existing, data, actor_id):
+    return ((existing.created_by, existing.product_id, existing.count_date, existing.actual_quantity,
+             existing.note, existing.ledger_version) == (actor_id, data.product_id, data.count_date,
+             data.actual_quantity, data.note.strip(), data.ledger_version)
+            and (data.batch_basis_version is None or existing.batch_basis_version == data.batch_basis_version))
+
+
+@router.post("/stock-counts/{count_id}/adjustment-preview")
+async def stock_adjustment_preview(count_id: int, data: InventoryAdjustmentPlan, db: AsyncSession = Depends(get_db),
+                                   user: User = Depends(RequireAdmin)):
+    return await preview_count_adjustment(db, count_id, data)
+
+
+@router.post("/stock-counts/{count_id}/adjustments")
+async def confirm_stock_adjustment(count_id: int, data: InventoryAdjustmentConfirm, db: AsyncSession = Depends(get_db),
+                                   user: User = Depends(RequireAdmin)):
+    return await confirm_count_adjustment(db, count_id, data, user)
+
+
+@router.get("/stock-adjustments")
+async def stock_adjustments(product_id: int = Query(..., gt=0), page: int = Query(1, ge=1),
+                            page_size: int = Query(20, ge=1, le=100), db: AsyncSession = Depends(get_db),
+                            user: User = Depends(RequireAdmin)):
+    return await adjustment_page(db, product_id, page, page_size)
+
+
+@router.get("/stock-adjustments/{adjustment_id}")
+async def stock_adjustment_detail(adjustment_id: int, db: AsyncSession = Depends(get_db), user: User = Depends(RequireAdmin)):
+    return await adjustment_detail(db, adjustment_id)
+
+
+@router.post("/stock-adjustments/{adjustment_id}/reverse-preview")
+async def stock_adjustment_reverse_preview(adjustment_id: int, db: AsyncSession = Depends(get_db),
+                                           user: User = Depends(RequireAdmin)):
+    return await preview_adjustment_reversal(db, adjustment_id)
+
+
+@router.post("/stock-adjustments/{adjustment_id}/reverse")
+async def reverse_stock_adjustment(adjustment_id: int, data: InventoryAdjustmentReverse, db: AsyncSession = Depends(get_db),
+                                   user: User = Depends(RequireAdmin)):
+    return await reverse_adjustment(db, adjustment_id, data, user)
 
 
 @router.get("/assessment/export")
@@ -185,9 +233,10 @@ async def overview(
 async def activity_data(db, user, month, products, *, bounds=None):
     start, end = bounds if bounds is not None else month_bounds(month)
     scope = _sale_store_scope(user)  # 未绑定账号不能读取出库数据，沿用销售端的兼容归属。
-    sources = await load_activity_sources(db, [p.id for p in products], start, end, scope)
-    activity, events = build_activity(*sources, start, end, full_scope=user.role == "admin",
-                                      include_voided=user.role != "viewer")
+    batches, changes, sales, totals, adjustment_lines = await load_activity_sources(
+        db, [p.id for p in products], start, end, scope)
+    activity, events = build_activity(batches, changes, sales, totals, start, end, full_scope=user.role == "admin",
+        include_voided=user.role != "viewer", adjustment_lines=adjustment_lines)
     return start, end, activity, events
 
 

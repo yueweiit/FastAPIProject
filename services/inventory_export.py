@@ -176,13 +176,21 @@ def build_assessment_workbook(products, *, as_of, scope, keyword=None):
     rows = []
     for product in products:
         count = product["count"] or {}
-        status = "账面已变化，需复核" if product["count_basis_changed"] else "已盘点" if count else "未盘点"
+        adjustment = count.get("adjustment")
+        if adjustment:
+            status = "已冲销" if adjustment["reversal_id"] else "已调整"
+        elif product["count_basis_changed"]:
+            status = "账面已变化，需复核"
+        else:
+            status = "待调整" if count.get("difference") else "无差异" if count else "未盘点"
         row = [product["sku"], product["name"], product["month_inbound"], product["month_outbound"],
                product["system_quantity"], product["average_unit_cost"], product["inventory_amount"],
                product["impairment_amount"], product["monthly_total_impairment_amount"], product["book_value"],
                count.get("system_quantity"), count.get("actual_quantity"), count.get("difference"),
                count.get("count_date"), count.get("created_at"), status,
-               "；".join(filter(None, [count.get("note"), _notes(product, scope)]))]
+               "；".join(filter(None, [count.get("note"), _notes(product, scope),
+                   f"调整单 PD-{adjustment['adjustment_id']}" if adjustment else "",
+                   f"冲销单 PD-{adjustment['reversal_id']}" if adjustment and adjustment["reversal_id"] else ""]))]
         rows.append(row)
         _append(sheet, row, len(rows) + 1)
     _format(sheet, {1:24,2:36,**{col:23 for col in range(3,17)},17:70}, numeric=(3,4,5,11,12,13), money=range(6,11))

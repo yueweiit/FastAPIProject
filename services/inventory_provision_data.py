@@ -5,12 +5,13 @@ from types import SimpleNamespace
 from fastapi import HTTPException
 
 from sqlalchemy import func, or_, select
-from models import InventoryBatch, Product, ProductImpairmentRule, Sale, SaleCostDetail, Store, User
+from models import InventoryAdjustment, InventoryAdjustmentLine, InventoryBatch, Product, ProductImpairmentRule, Sale, SaleCostDetail, Store, User
 from services.cost_layers import AdjustedBatch, load_cost_layers, unit_adjustment
 from services.batch_store_allocations import AssignedBatch, load_batch_store_allocations
 from services.batch_impairment_history import load_rules
 from services.inventory_impairment import ImpairmentRule, InventoryLayer
-from services.inventory_provision_movements import ProvisionSale, replay_inventory_provisions
+from services.inventory_provision_movements import ProvisionAdjustment, ProvisionSale, replay_inventory_provisions
+from services.inventory_adjustment_ledger import adjustment_lines_statement, is_gain_receipt
 from services.sales_classification import inventory_sales_condition, OPENING_DEDUCTION
 
 
@@ -73,6 +74,11 @@ async def load_inventory_provision_data(db, report_date: date, *, product_ids=No
                            isinstance(getattr(row, "business_metadata", None), dict)
                            and row.business_metadata.get("kind") == OPENING_DEDUCTION)
              for row in sale_rows]
+    movement_rows = (await db.execute(adjustment_lines_statement().where(
+        InventoryAdjustmentLine.batch_id.in_(batch_ids), InventoryAdjustment.occurred_at < cutoff))).all() if batch_ids else []
+    adjustments = [ProvisionAdjustment(document.id, line.batch_id, document.occurred_at,
+                                       line.quantity_delta, document.reversal_of_id, line.sale_detail_watermark)
+                   for line, document in movement_rows if not is_gain_receipt(line, document)]
     previous_end = (report_date.replace(day=1) - timedelta(days=1))
     balance_dates = [previous_end, (previous_end.replace(day=1) - timedelta(days=1)), date(report_date.year - 1, 12, 31)]
     boundary_dates = {row[0].id: [rule.effective_date - timedelta(days=1)
@@ -80,7 +86,7 @@ async def load_inventory_provision_data(db, report_date: date, *, product_ids=No
                       for row in batch_rows if row[0].allocation_rules}
     try:
         replay = replay_inventory_provisions(layers, sales, report_date, balance_dates=balance_dates,
-                                             batch_balance_dates=boundary_dates)
+                                             batch_balance_dates=boundary_dates, adjustments=adjustments)
     except ValueError as exc:
         if not str(exc).startswith("opening_deduction_quantity_invalid:"):
             raise

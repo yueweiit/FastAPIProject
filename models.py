@@ -121,6 +121,8 @@ class InventoryStockCount(Base):
     system_quantity: Mapped[int] = mapped_column(BigInteger)
     actual_quantity: Mapped[int] = mapped_column(BigInteger)
     ledger_version: Mapped[str] = mapped_column(String(64))
+    batch_basis_version: Mapped[str | None] = mapped_column(String(64))
+    counted_at: Mapped[datetime | None] = mapped_column(DateTime)  # 上海时间，固定实盘保存时的业务界线
     request_key: Mapped[str] = mapped_column(String(64), unique=True)
     note: Mapped[str] = mapped_column(String(1000), default="")
     created_by: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"))
@@ -228,6 +230,48 @@ class InventoryBatch(Base):
             values[column.key] = value
         encoded = json.dumps(values, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         return sha256(encoded.encode("utf-8")).hexdigest()
+
+
+class InventoryAdjustment(Base):
+    """盘点过账和冲销各占一张追加式单据。"""
+    __tablename__ = "inventory_adjustments"
+    __table_args__ = (
+        Index("ix_inventory_adjustments_product_time", "product_id", "occurred_at", "id"),
+        {"mysql_engine": "InnoDB", "mysql_charset": "utf8mb4"},
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    product_id: Mapped[int] = mapped_column(Integer, ForeignKey("products.id"))
+    stock_count_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("inventory_stock_counts.id"), unique=True)
+    reversal_of_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("inventory_adjustments.id"), unique=True)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime)  # 上海业务时间，与批次、销售流水共用时间基准
+    before_quantity: Mapped[int] = mapped_column(BigInteger)
+    after_quantity: Mapped[int] = mapped_column(BigInteger)
+    actor_id: Mapped[int] = mapped_column(Integer)
+    actor_name: Mapped[str] = mapped_column(String(64))
+    reason: Mapped[str] = mapped_column(String(1000))
+    cost_reference: Mapped[str] = mapped_column(String(1000), default="")
+    request_fingerprint: Mapped[str | None] = mapped_column(String(64))
+
+
+class InventoryAdjustmentLine(Base):
+    __tablename__ = "inventory_adjustment_lines"
+    __table_args__ = (
+        UniqueConstraint("adjustment_id", "batch_id", name="uq_inventory_adjustment_batch"),
+        {"mysql_engine": "InnoDB", "mysql_charset": "utf8mb4"},
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    adjustment_id: Mapped[int] = mapped_column(Integer, ForeignKey("inventory_adjustments.id"))
+    batch_id: Mapped[int] = mapped_column(Integer, ForeignKey("inventory_batches.id"), index=True)
+    batch_no: Mapped[str] = mapped_column(String(64))
+    quantity_delta: Mapped[int] = mapped_column(Integer)
+    before_quantity: Mapped[int] = mapped_column(Integer)
+    after_quantity: Mapped[int] = mapped_column(Integer)
+    unit_cost: Mapped[Decimal] = mapped_column(DECIMAL(12, 4))
+    store_names: Mapped[list[str]] = mapped_column(JSON, default=list)
+    provision_transfer: Mapped[Decimal | None] = mapped_column(DECIMAL(22, 4))
+    sale_detail_watermark: Mapped[int | None] = mapped_column(Integer)
 
 
 class BatchImpairmentStore(Base):

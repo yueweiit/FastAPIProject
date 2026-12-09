@@ -200,7 +200,7 @@ def version_workbook(version):
         "sold_cost_amount", "previous_book_value", "impairment_rate", "impairment_amount", "monthly_impairment_amount",
         "opening_impairment_amount", "monthly_total_impairment_amount", "monthly_writeoff_amount",
         "inventory_amount", "original_quantity", "sold_quantity", "quantity", "previous_month_quantity", "provision_quantity",
-        "monthly_transfer_in_amount", "monthly_transfer_out_amount"}
+        "monthly_transfer_in_amount", "monthly_transfer_out_amount", "monthly_count_provision_transfer"}
     for raw in payload["inventory"]:
         item = dict(raw)
         item["arrived_at"] = date.fromisoformat(item["arrived_at"])

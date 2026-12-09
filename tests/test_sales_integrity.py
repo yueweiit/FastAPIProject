@@ -9,7 +9,7 @@ from fastapi import HTTPException
 from sqlalchemy import create_engine
 from sqlalchemy.exc import IntegrityError
 
-from models import Sale
+from models import Product, Sale
 from routers.sales import _allocate_available_stock, create_sale
 from schemas import SaleCreate
 from services.fifo import InsufficientStockError, fifo_sell
@@ -85,7 +85,7 @@ class SalesIntegrityTests(unittest.IsolatedAsyncioTestCase):
 
         class GuardedSession(_Session):
             async def execute(self, statement):
-                if [table.name for table in statement.get_final_froms()] == ["products"]:
+                if statement.column_descriptions[0]["entity"] is Product:
                     return _Rows([SimpleNamespace(id=1, sku="SKU", name="商品", specification=None)])
                 return await super().execute(statement)
 

@@ -442,7 +442,8 @@ async function main() {
         '/sales-import-results.js':'static/sales-import-results.js',
         '/sales-deduction-preview.js':'static/sales-deduction-preview.js',
         '/product-search.js':'static/product-search.js',
-        '/inventory-workspace.js': 'static/inventory-workspace.js', '/inventory-assessment.js': 'static/inventory-assessment.js', '/inventory-allocations.js': 'static/inventory-allocations.js'};
+        '/inventory-workspace.js': 'static/inventory-workspace.js', '/inventory-assessment.js': 'static/inventory-assessment.js',
+        '/inventory-allocations.js': 'static/inventory-allocations.js', '/inventory-adjustments.js': 'static/inventory-adjustments.js'};
     const server = http.createServer((req, res) => {
         if (new URL(req.url,'http://unit.invalid').pathname==='/sales/import-stream') {
             const item={body:'',write:event=>res.write(JSON.stringify(event)+'\n'),end:()=>res.end()};
@@ -479,6 +480,7 @@ async function main() {
         let pendingStatus=200;
         const manualSettlementCalls=[];let manualStatus=200;
         let countGate=null,countStatus=200,countNetworkError=false,countRecords=[],countCalls=[];
+        let adjustmentsEnabled=false,stockOverrides=new Map(),stockAdjustments=[],stockAdjustmentCalls=[],stockAdjustmentGate=null;
         const assignmentStores = [{id: 7, name: '店铺A', is_active: true}, {id: 8, name: '<店铺B>', is_active: true}];
         const batchFixture = {id: 1, product_id: 1, batch_no: 'IN-TEST-1', user_id: 10, quantity: 100, remaining_quantity: 70,
             purchase_price: '10.0000', total_amount: '1000.0000', unit_cost: '10.0000', shipping_cost: '0.0000', last_mile_cost: '0.0000',
@@ -515,13 +517,58 @@ async function main() {
             if (url.pathname === '/inventory/assessment/export') return route.fulfill({status:200,
                 contentType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',body:Buffer.from('PK\x03\x04fixture')});
             if (url.pathname === '/inventory/assessment') return fulfill({items:products.map(p=>({
-                product_id:p.id,sku:p.sku,name:p.name,as_of:url.searchParams.get('as_of'),system_quantity:p.stock_quantity,
+                product_id:p.id,sku:p.sku,name:p.name,as_of:url.searchParams.get('as_of'),system_quantity:stockOverrides.get(p.id)??p.stock_quantity,
                 month_inbound:100,month_outbound:20,average_unit_cost:p.id===4?null:10,inventory_amount:p.id===4?null:p.stock_quantity*10,
                 impairment_amount:p.id===4?null:10,monthly_total_impairment_amount:p.id===4?null:12,book_value:p.id===4?null:p.stock_quantity*10-10,
-                ledger_version:'a'.repeat(64),warnings:p.id===4?['inventory_assessment_quantity_mismatch']:[],count:countRecords.filter(r=>r.product_id===p.id).at(-1)||null,count_basis_changed:false,
+                ledger_version:'a'.repeat(64),batch_basis_version:'b'.repeat(64),warnings:p.id===4?['inventory_assessment_quantity_mismatch']:[],count:countRecords.filter(r=>r.product_id===p.id).at(-1)||null,count_basis_changed:false,
                 batches:[{batch_no:'<BATCH>',arrived_at:'2026-09-01',age_days:29,quantity:p.id===4?null:p.stock_quantity,unit_cost:10,
                     impairment_amount:p.id===4?null:10,store_names:['<店铺A>'],store_allocations:[{store_name:'<店铺A>',impairment_amount:p.id===4?null:10}],note:'<script>unsafe</script>'}]
-            })),total:4,page:1,page_size:20,can_write:role!=='viewer',scope:role==='admin'?'global':'shared_current'});
+            })),total:4,page:1,page_size:20,can_write:role!=='viewer',scope:role==='admin'?'global':'shared_current',
+                can_adjust:adjustmentsEnabled?role==='admin':undefined});
+            const adjustmentPath=url.pathname.match(/^\/inventory\/stock-counts\/(\d+)\/(adjustment-preview|adjustments)$/);
+            if(adjustmentPath){
+                const [,countId,action]=adjustmentPath;
+                const count=countRecords.find(record=>record.id===Number(countId));
+                const payload=route.request().postDataJSON();
+                const gain=count.difference>0, kind=gain?'gain':'loss';
+                const lines=[{batch_id:gain?null:1,batch_no:gain?null:'<BATCH>',before_quantity:gain?0:count.system_quantity,
+                    after_quantity:gain?count.difference:count.actual_quantity,quantity_delta:count.difference,
+                    unit_cost:gain?payload.unit_cost:'5.86',store_names:['<店铺B>'],provision_transfer:'0'}];
+                const plan={kind,before_quantity:count.system_quantity,after_quantity:count.actual_quantity,quantity_delta:count.difference,
+                    cost_delta:count.difference*Number(lines[0].unit_cost),preview_version:'b'.repeat(64),lines,
+                    eligible_batches:gain?undefined:[{batch_id:1,batch_no:'<BATCH>',remaining_quantity:count.system_quantity}]};
+                if(action==='adjustment-preview')return fulfill(plan);
+                stockAdjustmentCalls.push(payload);
+                if(stockAdjustmentGate){const held=stockAdjustmentGate;stockAdjustmentGate=null;await held.promise;}
+                const id=stockAdjustments.length+1;
+                const result={...plan,id,number:`PD-${id}`,product_id:count.product_id,stock_count_id:count.id,
+                    occurred_at:'2026-12-09T16:00:00',actor_name:'库存测试',reason:payload.reason,cost_reference:payload.cost_reference,
+                    lines:lines.map(line=>({...line,batch_no:line.batch_no||`PD-${id}`}))};
+                stockAdjustments.push(result);stockOverrides.set(count.product_id,count.actual_quantity);
+                count.adjustment={adjustment_id:id,reversal_id:null};
+                return fulfill(result);
+            }
+            if(url.pathname==='/inventory/stock-adjustments'){
+                const items=stockAdjustments.filter(record=>record.product_id===Number(url.searchParams.get('product_id'))).reverse();
+                return fulfill({items,total:items.length,page:1,page_size:20});
+            }
+            const recordedPath=url.pathname.match(/^\/inventory\/stock-adjustments\/(\d+)(?:\/(reverse-preview|reverse))?$/);
+            if(recordedPath){
+                const [,adjustmentId,action]=recordedPath;
+                const original=stockAdjustments.find(record=>record.id===Number(adjustmentId));
+                if(!action)return fulfill(original);
+                const lines=original.lines.map(line=>({...line,quantity_delta:-line.quantity_delta,
+                    before_quantity:line.after_quantity,after_quantity:line.before_quantity}));
+                const plan={kind:'reversal',before_quantity:original.after_quantity,after_quantity:original.before_quantity,
+                    quantity_delta:-original.quantity_delta,cost_delta:-original.cost_delta,preview_version:'c'.repeat(64),lines};
+                if(action==='reverse-preview')return fulfill(plan);
+                const id=stockAdjustments.length+1;
+                const result={...original,...plan,id,number:`PD-${id}`,reversal_of_id:original.id,reason:route.request().postDataJSON().reason};
+                original.reversal_id=id;
+                countRecords.find(record=>record.id===original.stock_count_id).adjustment.reversal_id=id;
+                stockAdjustments.push(result);stockOverrides.set(original.product_id,result.after_quantity);
+                return fulfill(result);
+            }
             if (url.pathname === '/inventory/stock-counts') {
                 if(route.request().method()==='POST') {
                     const payload=route.request().postDataJSON();countCalls.push(payload);
@@ -1614,6 +1661,7 @@ async function main() {
             check(countCalls.length,1);held.resolve();
             await page.locator('#ia-edit').waitFor({state:'hidden'});
             check(countRecords[0].actual_quantity,0);check(countRecords[0].difference,-7281);
+            check(countCalls[0].batch_basis_version,'b'.repeat(64));
             check(/^[A-Za-z0-9_-]{16,64}$/.test(countCalls[0].request_key),true);
             check(await page.locator('#ia-body > tr').first().locator(':scope > td').nth(10).innerText(),'0');
             await page.locator('[data-ia-history="1"]').click();
@@ -1662,6 +1710,53 @@ async function main() {
             check(await page.locator('#inventory-assessment-root').isVisible(),false);
             check(await page.locator('#inventory-workspace-root').isVisible(),true);
         }
+        // 实盘留痕，管理员二次确认库存调整；覆盖两份入口、盘亏、盘盈、记录及冲销。
+        adjustmentsEnabled=true;role='admin';
+        for(const suffix of ['/', '/copy']){
+            stockOverrides=new Map([[1,551]]);stockAdjustments=[];stockAdjustmentCalls=[];
+            countRecords=[{id:51,product_id:1,system_quantity:551,actual_quantity:449,difference:-102},
+                          {id:52,product_id:3,system_quantity:80,actual_quantity:82,difference:2}];
+            await page.goto(address+suffix);await page.waitForFunction(()=>CURRENT_USER_ID===10);
+            await page.locator('[data-inventory-nav]').click();await page.locator('[data-iw-action="assessment"]').click();
+            await page.locator('[data-ia-adjust="1"]').click();
+            await page.locator('#iad-preview-body strong').getByText('449',{exact:true}).waitFor();
+            check(await page.locator('#iad-preview-body').getByText('<店铺B>',{exact:true}).count(),1);
+            check(await page.locator('#iad-confirm').isDisabled(),true);
+            await page.locator('#iad-reason').fill('<盘亏说明>');await page.locator('#iad-docs').check();
+            check(await page.locator('#iad-confirm').isEnabled(),true);
+            const held=wait();stockAdjustmentGate=held;
+            await page.locator('#iad-confirm').click();
+            await page.locator('#iad-status').getByText('正在保存…',{exact:true}).waitFor();
+            check(await page.locator('#iad-confirm').isDisabled(),true);
+            await page.evaluate(()=>document.getElementById('iad-confirm').click());
+            held.resolve();
+            await page.locator('#iad-status').getByText('调整已记录，库存已更新。',{exact:true}).waitFor();
+            check(stockAdjustmentCalls.length,1);check(stockAdjustmentCalls[0].documents_checked,true);
+            check(await page.locator('#iad-body').getByText('<盘亏说明>',{exact:false}).count(),1);
+            await page.locator('[data-iad-action="close"]').click();
+            const lossRow=page.locator('#ia-body > tr').first();
+            await lossRow.getByText('已调整',{exact:true}).waitFor();
+            check(await lossRow.locator(':scope > td').nth(3).textContent(),'449');
+            check(await lossRow.locator(':scope > td').nth(11).textContent(),'-102');
+            await page.locator('[data-ia-adjustment-history="1"]').click();
+            await page.locator('[data-iad-action="view"][data-iad-id="1"]').click();
+            await page.locator('[data-iad-action="reverse"]').click();
+            await page.locator('#iad-reason').fill('冲销测试');await page.locator('#iad-confirm').click();
+            await page.locator('#iad-body').getByText('PD-2 · 冲销',{exact:true}).waitFor();
+            await page.locator('[data-iad-action="close"]').click();
+            await lossRow.getByText('已冲销',{exact:true}).waitFor();
+            check(await lossRow.locator(':scope > td').nth(3).textContent(),'551');
+            await page.locator('[data-ia-adjust="3"]').click();
+            await page.locator('#iad-cost').fill('8.125');await page.locator('#iad-cost-reference').fill('到仓成本凭证');
+            await page.locator('#iad-stores input[value="8"]').check();await page.locator('[data-iad-action="preview"]').click();
+            await page.locator('#iad-preview-body strong').getByText('82',{exact:true}).waitFor();
+            await page.locator('#iad-reason').fill('盘盈测试');await page.locator('#iad-docs').check();
+            await page.locator('#iad-confirm').click();
+            await page.locator('#iad-body').getByText('PD-3 · 盘盈',{exact:true}).waitFor();
+            check(stockAdjustmentCalls.at(-1).impairment_store_ids,[8]);
+            await page.locator('[data-iad-action="close"]').click();
+        }
+        adjustmentsEnabled=false;stockOverrides.clear();stockAdjustments=[];countRecords=[];
         // 损益说明收进问号；动态警示保持可见，汇率折叠且不能掩盖缺失汇率。
         role = 'admin';
         for (const suffix of ['/', '/copy']) {

@@ -60,6 +60,8 @@ from schemas import (
 from services.sales_pending import (pending_conditions, reason_expression, reason_code, saved_components,
                                     retry_pending, REASON_CODES, REASON_LABELS)
 from services.fifo import fifo_sell, lock_fifo_batches, InsufficientStockError
+from services.inventory_adjustment_ledger import (adjustment_cutoffs, hold_sales_before_adjustment,
+    load_reversal_stock_limits, precedes_adjustment, BACKDATED_ADJUSTMENT_MESSAGE, HISTORICAL_STOCK_MESSAGE)
 from services.exchange_rates import ExchangeRateError, get_cny_rates
 from services.financial_facts import (unlinked_settlement_events, count_unlinked_settlement_events,
                                       valid_rate, settlement_expense, settlement_amounts, COMPENSATION_TYPES,
@@ -514,20 +516,22 @@ def _component_allocation_shares(components: list[dict], item_quantity: int) -> 
 
 def _allocate_available_stock(
     candidates: list[dict], stock_map: dict[int, int], *, batches: list[InventoryBatch] | None = None,
+    reversal_limits=None,
 ) -> None:
     """Allocate stock in file order without partially fulfilling a row."""
     layers = defaultdict(list)
     if batches is None:
         for product_id, quantity in stock_map.items():
-            layers[product_id].append([date.min, quantity])
+            layers[product_id].append([date.min, quantity, None])
     else:
         for batch in sorted(batches, key=lambda item: (item.product_id, item.arrived_at, item.id)):
-            layers[batch.product_id].append([batch.arrived_at.date(), batch.remaining_quantity])
+            layers[batch.product_id].append([batch.arrived_at.date(), batch.remaining_quantity, batch.id])
     for item in candidates:
         if not item["is_inventory_sale"]:
             continue
 
-        sold_on = (item.get("sold_at") or datetime.now()).date()
+        sold_at = (item.get("sold_at") or datetime.now()).replace(tzinfo=None)
+        sold_on = sold_at.date()
 
         requirements = []
         demands = Counter()
@@ -540,7 +544,7 @@ def _allocate_available_stock(
             products[product.id] = product
 
         available_by_product = {
-            product_id: sum(quantity for arrived_on, quantity in layers[product_id] if arrived_on <= sold_on)
+            product_id: sum(quantity for arrived_on, quantity, _batch_id in layers[product_id] if arrived_on <= sold_on)
             for product_id in demands
         }
         for component, _required in requirements:
@@ -555,17 +559,33 @@ def _allocate_available_stock(
             item["is_inventory_sale"] = False
             continue
 
-        for component, required in requirements:
-            component["sale_quantity"] = required
-            remaining = required
-            for layer in layers[component["product"].id]:
+        deductions = []
+        for product_id, remaining in demands.items():
+            for layer in layers[product_id]:
                 if layer[0] > sold_on:
                     continue
                 take = min(remaining, layer[1])
-                layer[1] -= take
+                if take:
+                    deductions.append((layer, take))
                 remaining -= take
                 if not remaining:
                     break
+        if reversal_limits and not reversal_limits.reserve({layer[2]: take for layer, take in deductions}, sold_at):
+            item["mapping_error"] = HISTORICAL_STOCK_MESSAGE
+            item["is_inventory_sale"] = False
+            continue
+        for layer, take in deductions:
+            layer[1] -= take
+        for component, required in requirements:
+            component["sale_quantity"] = required
+
+
+async def _allocate_stock_with_adjustments(db, candidates, product_ids, batches, *, lock):
+    await hold_sales_before_adjustment(db, candidates, product_ids, lock=lock)
+    earliest = min((item["sold_at"].replace(tzinfo=None) for item in candidates
+                    if item["is_inventory_sale"] and item["sold_at"] is not None), default=None)
+    limits = await load_reversal_stock_limits(db, batches, earliest, lock=lock)
+    _allocate_available_stock(candidates, {}, batches=batches, reversal_limits=limits)
 
 
 def _order_no(order_id: str, sku_id: str) -> str:
@@ -904,6 +924,7 @@ async def _write_candidate_sales(db, item, *, user_id, store_id):
                 store_id=store_id,
                 commit=False,
                 claim_order=not component_sales,
+                adjustment_checked=True,
             )
         except InsufficientStockError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -1189,10 +1210,7 @@ async def _import_sales_file(file, db, user, store_id, progress=None, *, preview
     if errors:
         return _import_error_response(source_kind, sheet_name, len(rows), len(rows), errors, warnings)
     if required_product_ids:
-        stock_map: dict[int, int] = {}
-        for batch in locked_batches:
-            stock_map[batch.product_id] = stock_map.get(batch.product_id, 0) + batch.remaining_quantity
-        _allocate_available_stock(candidates, stock_map, batches=locked_batches)
+        await _allocate_stock_with_adjustments(db, candidates, required_product_ids, locked_batches, lock=not preview)
 
     pending_confirmation = sum(1 for item in candidates if item["mapping_error"])
     plan = {"rows": sales_preview.candidate_rows(candidates), "skipped_duplicates": skipped_duplicates}
@@ -1410,7 +1428,9 @@ async def rollback_sales_import(
                 select(
                     SaleCostDetail.batch_id,
                     func.sum(SaleCostDetail.quantity),
+                    func.min(Sale.sold_at),
                 )
+                .join(Sale, Sale.id == SaleCostDetail.sale_id)
                 .where(SaleCostDetail.sale_id.in_(sale_ids))
                 .group_by(SaleCostDetail.batch_id)
             )
@@ -1431,14 +1451,17 @@ async def rollback_sales_import(
                 )
             ).scalars()
         }
-        for batch_id, quantity in restore_rows:
+        cutoffs = await adjustment_cutoffs(db, {batch.product_id for batch in inventory_batches.values()}, lock=True)
+        for batch_id, quantity, sold_at in restore_rows:
             inventory_batch = inventory_batches.get(batch_id)
             quantity = int(quantity or 0)
             if not inventory_batch:
                 raise HTTPException(status_code=409, detail=f"库存批次 {batch_id} 不存在，无法撤销")
+            if precedes_adjustment(cutoffs, inventory_batch.product_id, sold_at):
+                raise HTTPException(409, detail={"code": "inventory_adjustment_backdated", "message": BACKDATED_ADJUSTMENT_MESSAGE})
             if inventory_batch.remaining_quantity + quantity > inventory_batch.quantity:
                 raise HTTPException(status_code=409, detail=f"库存批次 {inventory_batch.batch_no} 的恢复数量异常")
-        for batch_id, quantity in restore_rows:
+        for batch_id, quantity, _sold_at in restore_rows:
             quantity = int(quantity or 0)
             inventory_batches[batch_id].remaining_quantity += quantity
             restored_quantity += quantity

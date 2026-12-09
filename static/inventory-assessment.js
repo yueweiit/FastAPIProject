@@ -1,4 +1,4 @@
-/* 盘点只保存对照记录；文案集中维护，沿用中文回退。 */
+/* 盘点对照、库存金额及调整入口。 */
 (() => {
     'use strict';
     const messages = {'zh-CN': {
@@ -9,10 +9,12 @@
         state:'盘点状态', operation:'操作', enter:'录入实盘', history:'盘点记录', batches:'展开批次', batchDetails:'批次明细', batch:'批次号',
         arrival:'入库日期', age:'入库天数', quantity:'剩余数量', unitCost:'单件成本', stores:'跌价归属 / 分摊',
         save:'保存盘点', cancel:'取消', close:'关闭', note:'备注', uncounted:'未盘点', counted:'已盘点', stale:'账面已变化，需复核',
+        noDifference:'无差异', pendingAdjustment:'待调整', adjusted:'已调整', reversed:'已冲销',
+        confirmAdjustment:'确认调整', adjustmentHistory:'调整记录',
         saved:'盘点已保存；库存和跌价未调整。', loading:'正在读取…', failed:'操作失败：', empty:'没有符合条件的商品。',
         pending:'待核对', unknownStore:'待分配', allocations:'跌价归属', previous:'上一页', next:'下一页', total:'本页合计',
         page:'共{total}个商品 · 第{page}页', revision:'版本', savedAt:'保存时间（UTC）', actor:'操作人ID',
-        help:'表格可左右滚动，录入和记录入口固定在右侧。差异 = 实盘数量 − 盘点时账面数。0是有效实盘，空白表示未盘点；保存仅记录对照，不调整库存、FIFO、成本或跌价。后续补单、更正或撤销会提示账面已变化，旧差异保留。日期按自然日日末核对。',
+        help:'差异 = 实盘数量 − 盘点时账面数。0 是有效实盘，空白表示未盘点。保存实盘后，管理员可确认当天的盘盈或盘亏并更新账面库存。盘点记录保留原账面数和差异。',
         restricted:'当前账号仅可查看/盘点今日共享库存；出库及店铺跌价分摊仅含绑定店铺。历史全量盘点由管理员处理。',
         costHelp:'金额均为人民币。库存成本、跌价、账面价值均按系统库存计算，实盘数量不参与。各入库批次独立计算后汇总；规则缺失/异常说明见批次提示。',
         invalid:'实盘数量须为0至2147483647的整数，备注不超过1000字。', noHistory:'暂无盘点记录。',
@@ -39,6 +41,7 @@
     const controllers=new Set();
     function reset() {
         window.InventoryAllocations?.reset();
+        window.InventoryAdjustments?.reset();
         serial++;historySerial++;controllers.forEach(c=>c.abort());controllers.clear();busy=false;state=null;editor=null;submission=null;
         if(root()){root().querySelectorAll('dialog').forEach(d=>{if(d.open)d.close();});root().replaceChildren();root().hidden=true;}
     }
@@ -75,7 +78,7 @@
           <div class="inventory-footer"><span id="ia-page"></span><div><button type="button" data-ia-action="previous" class="btn btn-secondary">${h(t('previous'))}</button><button type="button" data-ia-action="next" class="btn btn-secondary">${h(t('next'))}</button></div></div>
           <dialog id="ia-edit" class="product-import-dialog inventory-detail"><form id="ia-edit-form" novalidate><h3 id="ia-edit-title"></h3><p id="ia-edit-basis" class="inventory-note"></p><label class="form-group">${h(t('actual'))}<input id="ia-actual" type="number" min="0" max="2147483647" step="1" required></label><p id="ia-preview" class="inventory-note"></p><label class="form-group">${h(t('note'))}<textarea id="ia-note" maxlength="1000"></textarea></label><p id="ia-edit-status" role="status" aria-live="polite"></p><button class="btn btn-primary" id="ia-save">${h(t('save'))}</button><button type="button" class="btn btn-secondary" data-ia-action="cancel">${h(t('cancel'))}</button></form></dialog>
           <dialog id="ia-batches" class="product-import-dialog inventory-detail"><h3 id="ia-batch-title"></h3><div id="ia-batch-body" class="table-scroll"></div><button class="btn btn-secondary" type="button" data-ia-action="close-batches">${h(t('close'))}</button></dialog>
-          <dialog id="ia-history" class="product-import-dialog inventory-detail"><h3>${h(t('history'))}</h3><p id="ia-history-status" role="status"></p><div class="table-scroll"><table><thead><tr>${['revision','countBook','actual','difference','savedAt','actor','note'].map(k=>`<th>${h(t(k))}</th>`).join('')}</tr></thead><tbody id="ia-history-body"></tbody></table></div><button class="btn btn-secondary" type="button" data-ia-action="history-previous">${h(t('previous'))}</button><button class="btn btn-secondary" type="button" data-ia-action="history-next">${h(t('next'))}</button><button class="btn btn-secondary" type="button" data-ia-action="close-history">${h(t('close'))}</button></dialog></div>`;
+          <dialog id="ia-history" class="product-import-dialog inventory-detail"><h3>${h(t('history'))}</h3><p id="ia-history-status" role="status"></p><div class="table-scroll"><table><thead><tr>${['revision','countBook','actual','difference','savedAt','actor','note','adjustmentHistory'].map(k=>`<th>${h(t(k))}</th>`).join('')}</tr></thead><tbody id="ia-history-body"></tbody></table></div><button class="btn btn-secondary" type="button" data-ia-action="history-previous">${h(t('previous'))}</button><button class="btn btn-secondary" type="button" data-ia-action="history-next">${h(t('next'))}</button><button class="btn btn-secondary" type="button" data-ia-action="close-history">${h(t('close'))}</button></dialog><div id="ia-adjustments"></div></div>`;
         node('query').onsubmit=event=>{event.preventDefault();if(busy)return;const keyword=node('keyword').value.trim();if(keyword!==state.keyword)state.productId=0;state.keyword=keyword;state.asOf=node('date').value;state.page=1;load();};
         node('actual').oninput=()=>{node('preview').textContent=`${t('difference')}: ${node('actual').value===''?'—':n(Number(node('actual').value)-editor.system_quantity)}`;};
         node('edit-form').onsubmit=event=>{event.preventDefault();save();};
@@ -83,12 +86,21 @@
         node('history').addEventListener('close',()=>historySerial++);
         root().onclick=event=>{
             const button=event.target.closest('button');if(!button||busy)return;
-            if((button.dataset.iaEdit||button.dataset.iaHistory||button.dataset.iaAction==='export')&&
+            if((button.dataset.iaEdit||button.dataset.iaHistory||button.dataset.iaAdjust||button.dataset.iaAdjustmentHistory||button.dataset.iaAction==='export')&&
                 (node('date').value!==state.asOf||node('keyword').value.trim()!==state.keyword)){
                 node('status').textContent=t('queryFirst');return;
             }
             if(button.dataset.iaBatch){node('batch-title').textContent=`${t('batchDetails')} · ${state.data.items.find(row=>row.product_id===Number(button.dataset.iaBatch)).sku} · ${state.asOf}`;node('batch-body').innerHTML=node(`batches-${button.dataset.iaBatch}`).innerHTML;node('batches').showModal();return;}
             if(button.dataset.iaEdit){openEditor(Number(button.dataset.iaEdit));return;}
+            const adjustmentProduct = button.dataset.iaAdjust || button.dataset.iaAdjustmentHistory;
+            if(adjustmentProduct){
+                const row=state.data.items.find(item=>item.product_id===Number(adjustmentProduct));
+                if(row && isAdmin()){
+                    if(button.dataset.iaAdjust)window.InventoryAdjustments?.openCount(row,request,load);
+                    else window.InventoryAdjustments?.openHistory(row,request,load);
+                }
+                return;
+            }
             if(button.dataset.iaAllocation){
                 const row=state.data.items.find(item=>item.product_id===Number(button.dataset.iaAllocation));
                 if(row)window.InventoryAllocations?.open(row.product_id,`${row.sku} · ${row.name}`,()=>load());
@@ -106,13 +118,25 @@
             else if(action==='history-previous'||action==='history-next'){historyPage+=action==='history-next'?1:-1;history();}
         };
     }
+    function countStatus(row) {
+        if (!row.count) return 'uncounted';
+        if (row.count.adjustment) return row.count.adjustment.reversal_id ? 'reversed' : 'adjusted';
+        if (row.count_basis_changed) return 'stale';
+        if (state.data.can_adjust === undefined) return 'counted';
+        return row.count.difference ? 'pendingAdjustment' : 'noDifference';
+    }
     function render() {
         const rows=state.data.items;
         node('body').innerHTML=rows.length?rows.map(row=>{
             const count=row.count||{};
+            const status=countStatus(row);
+            const confirm=state.data.can_adjust && status==='pendingAdjustment' && row.system_quantity!=null
+                ? `<button type="button" class="btn btn-secondary" data-ia-adjust="${row.product_id}">${h(t('confirmAdjustment'))}</button>` : '';
+            const history=isAdmin() && state.data.can_adjust!==undefined
+                ? `<button type="button" class="btn btn-secondary" data-ia-adjustment-history="${row.product_id}">${h(t('adjustmentHistory'))}</button>` : '';
             const batches=row.batches.map(batch=>`<tr><td>${h(batch.batch_no)}</td><td>${h(batch.arrived_at)}</td><td>${h(n(batch.age_days))}</td><td>${h(n(batch.quantity))}</td><td>${h(money(batch.unit_cost))}</td><td title="${h(batch.note)}">${h(money(batch.impairment_amount))}</td><td>${h(batch.store_names.join(' / ')||t('unknownStore'))}${batch.store_allocations.map(owner=>`<div>${h(owner.store_name)}: ${h(money(owner.impairment_amount))}</div>`).join('')}</td></tr>`).join('');
             const warnings=(row.warnings||[]).map(code=>t(code)!==code?t(code):window.InventoryWorkspace.text(code)).join('；');
-            return `<tr><td><strong>${h(row.sku)}</strong><div>${h(row.name)}</div>${warnings?`<span class="tag tag-orange" title="${h(warnings)}">${h(t('pending'))}</span>`:''}<button type="button" class="btn btn-secondary" data-ia-batch="${row.product_id}">${h(t('batches'))}</button><template id="ia-batches-${row.product_id}"><table><thead><tr>${['batch','arrival','age','quantity','unitCost','impairment','stores'].map(key=>`<th>${h(t(key))}</th>`).join('')}</tr></thead><tbody>${batches}</tbody></table></template></td>${['month_inbound','month_outbound','system_quantity'].map(k=>`<td>${h(n(row[k]))}</td>`).join('')}${['average_unit_cost','inventory_amount','impairment_amount','monthly_total_impairment_amount','book_value'].map(k=>`<td>${h(money(row[k]))}</td>`).join('')}<td>${h(n(count.system_quantity))}</td><td>${h(n(count.actual_quantity))}</td><td>${h(n(count.difference))}</td><td>${h(t(row.count_basis_changed?'stale':row.count?'counted':'uncounted'))}</td><td>${state.data.can_write&&row.system_quantity!=null?`<button class="btn btn-secondary" data-ia-edit="${row.product_id}">${h(t('enter'))}</button>`:''}<button class="btn btn-secondary" data-ia-history="${row.product_id}">${h(t('history'))}</button><button class="btn btn-secondary" data-ia-allocation="${row.product_id}">${h(t('allocations'))}</button></td></tr>`;
+            return `<tr><td><strong>${h(row.sku)}</strong><div>${h(row.name)}</div>${warnings?`<span class="tag tag-orange" title="${h(warnings)}">${h(t('pending'))}</span>`:''}<button type="button" class="btn btn-secondary" data-ia-batch="${row.product_id}">${h(t('batches'))}</button><template id="ia-batches-${row.product_id}"><table><thead><tr>${['batch','arrival','age','quantity','unitCost','impairment','stores'].map(key=>`<th>${h(t(key))}</th>`).join('')}</tr></thead><tbody>${batches}</tbody></table></template></td>${['month_inbound','month_outbound','system_quantity'].map(k=>`<td>${h(n(row[k]))}</td>`).join('')}${['average_unit_cost','inventory_amount','impairment_amount','monthly_total_impairment_amount','book_value'].map(k=>`<td>${h(money(row[k]))}</td>`).join('')}<td>${h(n(count.system_quantity))}</td><td>${h(n(count.actual_quantity))}</td><td>${h(n(count.difference))}</td><td>${h(t(status))}</td><td>${state.data.can_write&&row.system_quantity!=null?`<button class="btn btn-secondary" data-ia-edit="${row.product_id}">${h(t('enter'))}</button>`:''}${confirm}<button class="btn btn-secondary" data-ia-history="${row.product_id}">${h(t('history'))}</button>${history}<button class="btn btn-secondary" data-ia-allocation="${row.product_id}">${h(t('allocations'))}</button></td></tr>`;
         }).join(''):`<tr><td colspan="14">${h(t('empty'))}</td></tr>`;
         const sums=['month_inbound','month_outbound','system_quantity','average_unit_cost','inventory_amount','impairment_amount','monthly_total_impairment_amount','book_value'];
         node('total').innerHTML=`<tr><td>${h(t('total'))}</td>${sums.map((key,i)=>{
@@ -149,7 +173,7 @@
         busy=true;controls.forEach(([control])=>control.disabled=true);node('edit-status').textContent=t('loading');
         try{
             const payload={product_id:row.product_id,count_date:state.asOf,actual_quantity:actual,note:node('note').value,
-                ledger_version:row.ledger_version,previous_id:row.count?.id??null};
+                ledger_version:row.ledger_version,batch_basis_version:row.batch_basis_version,previous_id:row.count?.id??null};
             const signature=JSON.stringify(payload);
             if(submission?.signature!==signature)submission={signature,key:globalThis.crypto?.randomUUID?.()||`count_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}_${Math.random().toString(36).slice(2)}`};
             payload.request_key=submission.key;
@@ -164,7 +188,11 @@
         try{const data=await request(`/inventory/stock-counts?${new URLSearchParams({product_id:historyProduct,count_date:state.asOf,page:historyPage,page_size:20})}`);
             if(!data||!valid(epoch)||revision!==historySerial||!node('history').open)return;
             historyPage=data.page;node('history-status').textContent=data.items.length?'':t('noHistory');
-            node('history-body').innerHTML=data.items.map(row=>`<tr>${[row.revision,row.system_quantity,row.actual_quantity,row.difference,row.created_at,row.created_by,row.note].map(value=>`<td>${h(value)}</td>`).join('')}</tr>`).join('');
+            node('history-body').innerHTML=data.items.map(row=>{
+                const adjustment=row.adjustment;
+                const reference=adjustment ? `PD-${adjustment.adjustment_id}${adjustment.reversal_id ? ` / PD-${adjustment.reversal_id}` : ''}` : '—';
+                return `<tr>${[row.revision,row.system_quantity,row.actual_quantity,row.difference,row.created_at,row.created_by,row.note,reference].map(value=>`<td>${h(value)}</td>`).join('')}</tr>`;
+            }).join('');
             root().querySelector('[data-ia-action="history-previous"]').disabled=historyPage<=1;
             root().querySelector('[data-ia-action="history-next"]').disabled=historyPage*20>=data.total;
         }catch(error){if(valid(epoch)&&revision===historySerial)node('history-status').textContent=t('failed')+error.message;}

@@ -59,7 +59,7 @@ from services.financial_facts import (
 from services.batch_store_allocations import has_unassigned_provision
 from services.inventory_provision_data import load_inventory_provision_data
 from services.cost_layers import fifo_cost_groups, load_cost_layers, unit_adjustment
-from services.batch_store_allocations import (AssignedBatch, allocated_batch_amount, allocated_provision_period,
+from services.batch_store_allocations import (AssignedBatch, allocated_batch_amount, allocated_count_provision_period, allocated_provision_period,
                                              allocated_provision_balance, allocated_provision_transfers,
                                              load_batch_store_allocations)
 from services.batch_impairment_history import load_rules, rule_at, rule_segments
@@ -1970,6 +1970,16 @@ async def _load_inventory_impairment_report_rows(
         row["monthly_transfer_in_amount"], row["monthly_transfer_out_amount"] = incoming, outgoing
         if incoming is None or outgoing is None:
             row["comparison_note"] += "；归属变更时准备余额或店铺缺失，准备转移待核对"
+        if configured and store_id is not None:
+            count_transfer = allocated_count_provision_period(replay, batch, store_id, month_start, end)
+        else:
+            count_transfer = _cost_units(batch.unit_cost, replay.adjustment_units(batch.id, month_start, end))
+        if count_transfer is None:
+            row["monthly_count_provision_transfer"] = None
+            row["comparison_note"] += "；本月盘点调整转出准备待核对"
+        elif count_transfer:
+            row["monthly_count_provision_transfer"] = count_transfer
+            row["comparison_note"] += f"；本月盘点调整净转出准备 {count_transfer:.2f} 元"
         result.append(row)
     return result
 
@@ -2014,6 +2024,7 @@ async def inventory_impairment_report(
             "monthly_writeoff_amount": item["monthly_writeoff_amount"],
             "monthly_transfer_in_amount": item["monthly_transfer_in_amount"],
             "monthly_transfer_out_amount": item["monthly_transfer_out_amount"],
+            "monthly_count_provision_transfer": item.get("monthly_count_provision_transfer", Decimal(0)),
             "book_value_difference": (
                 _subtract_known(book_value, previous_book_value)
             ),
@@ -2047,6 +2058,8 @@ def _summarize_inventory_impairment_rows(rows: list[dict]) -> list[dict]:
             summary[key] = None if None in values else sum(values)
         for key in amounts:
             summary[key] = _sum_known(item[key] for item in calculated)
+        summary["monthly_count_provision_transfer"] = _sum_known(
+            item.get("monthly_count_provision_transfer", Decimal(0)) for item in calculated)
         summary["book_value_difference"] = _sum_known(
             _subtract_known(item["book_value"], item["previous_book_value"]) for item in calculated)
         missing = sum(item["previous_book_value"] is None for item in items)

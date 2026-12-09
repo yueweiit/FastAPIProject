@@ -32,7 +32,9 @@ class _SnapshotDb:
             return _Result(self.batch_rows)
         if self.execute_count == 2:
             return _Result(self.rule_rows)
-        return _Result(self.deduction_rows)
+        if self.execute_count == 3:
+            return _Result(self.deduction_rows)
+        return _Result([])
 
     def add_all(self, values):
         self.added.extend(values)
@@ -79,7 +81,7 @@ class AccountingPeriodSnapshotTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(await create_period_snapshot(db, period))
         self.assertEqual(len(db.added), 1)
-        self.assertEqual(db.execute_count, 3)
+        self.assertEqual(db.execute_count, 4)
 
 
 if __name__ == "__main__":

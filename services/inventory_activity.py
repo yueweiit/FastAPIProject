@@ -1,25 +1,20 @@
 """只读库存日结：当前有效批次/FIFO明细及已有数量更正日志，不补造撤销流水。"""
 
 from collections import defaultdict
-from datetime import date, datetime, time, timedelta, timezone
-from zoneinfo import ZoneInfo
+from datetime import date, datetime, time, timedelta
 
 from fastapi import HTTPException
 from sqlalchemy import case, func, select
 
-from models import BatchChangeLog, InventoryBatch, Sale, SaleCostDetail
+from models import BatchChangeLog, InventoryAdjustment, InventoryAdjustmentLine, InventoryBatch, Sale, SaleCostDetail
+from services.inventory_adjustment_ledger import BUSINESS_ZONE, adjustment_lines_statement, is_gain_receipt, local_audit_time
 from services.sales_classification import inventory_sales_condition
 
-BUSINESS_ZONE = ZoneInfo("Asia/Shanghai")
 MAX_SOURCE_ROWS = 10000
 
 
 def business_today():
     return datetime.now(BUSINESS_ZONE).date()
-
-
-def local_audit_time(value):
-    return value.replace(tzinfo=timezone.utc).astimezone(BUSINESS_ZONE).replace(tzinfo=None)
 
 
 def month_bounds(month):
@@ -40,13 +35,13 @@ def check_source_size(rows):
 async def load_activity_sources(db, product_ids, start, end, sale_scope=None):
     """查询限于一页商品；出库按批次/日聚合，明细接口另外分页读取。"""
     if not product_ids:
-        return [], [], [], []
+        return [], [], [], [], []
     batches = check_source_size((await db.execute(select(InventoryBatch).where(
         InventoryBatch.product_id.in_(product_ids)).order_by(InventoryBatch.id)
         .limit(MAX_SOURCE_ROWS + 1))).scalars().all())
     ids = [batch.id for batch in batches]
     if not ids:
-        return batches, [], [], []
+        return batches, [], [], [], []
     # 后来的数量更正也要读取，才能从当前数量还原早期基数；不读取日志身份或原因。
     changes = check_source_size((await db.execute(select(
         BatchChangeLog.id, BatchChangeLog.batch_id, BatchChangeLog.created_at,
@@ -84,10 +79,15 @@ async def load_activity_sources(db, product_ids, start, end, sale_scope=None):
     ).join(Sale, Sale.id == SaleCostDetail.sale_id).where(
         SaleCostDetail.batch_id.in_(ids), *([sale_scope] if sale_scope is not None else []),
     ).group_by(SaleCostDetail.batch_id))).all()
-    return batches, changes, daily, totals
+    adjustments = check_source_size((await db.execute(adjustment_lines_statement()
+        .where(InventoryAdjustmentLine.batch_id.in_(ids))
+        .order_by(InventoryAdjustment.occurred_at, InventoryAdjustment.id, InventoryAdjustmentLine.id)
+        .limit(MAX_SOURCE_ROWS + 1))).all())
+    return batches, changes, daily, totals, adjustments
 
 
-def build_activity(batches, changes, sales, totals, start, end, *, full_scope, include_voided=True, batch_balances=None):
+def build_activity(batches, changes, sales, totals, start, end, *, full_scope, include_voided=True,
+                   batch_balances=None, adjustment_lines=()):
     """数量更正按日志日列调整；作废日移除余额；缺失/矛盾不伪造平账数。"""
     if batch_balances is not None:
         batch_balances.clear()
@@ -95,6 +95,13 @@ def build_activity(batches, changes, sales, totals, start, end, *, full_scope, i
     result = {}
     events = []
     changes_by_batch, sales_by_batch = defaultdict(list), defaultdict(dict)
+    gains = {}
+    adjustments_by_batch = defaultdict(list)
+    for line, adjustment in adjustment_lines:
+        if is_gain_receipt(line, adjustment):
+            gains[line.batch_id] = adjustment
+        else:
+            adjustments_by_batch[line.batch_id].append((line, adjustment))
     total_by_batch = {row.batch_id: row for row in totals}
     for row in changes:
         changes_by_batch[row.batch_id].append(row)
@@ -137,6 +144,9 @@ def build_activity(batches, changes, sales, totals, start, end, *, full_scope, i
             invalid = True
         receipt_known = not invalid
         receipt = (original + sum(delta for at, delta, _id in updates if at < batch.arrived_at)) if not cancelled_before_receipt else 0
+        gain = gains.get(batch.id)
+        stock_adjustments = adjustments_by_batch[batch.id]
+        net_adjustments = sum(line.quantity_delta for line, _ in stock_adjustments)
         total = total_by_batch.get(batch.id)
         opening_deduction = int(getattr(total, "opening_deduction", 0) or 0) if total else 0
         outbound_before = int(total.opening_outbound) if total else 0
@@ -147,9 +157,12 @@ def build_activity(batches, changes, sales, totals, start, end, *, full_scope, i
         if full_scope and total:
             if (total.first_sale and total.first_sale.date() < arrival) or (void_time and total.last_sale and total.last_sale > void_time):
                 invalid = True
-            if batch.quantity - int(total.quantity) != batch.remaining_quantity:
+            if batch.quantity + net_adjustments - int(total.quantity) != batch.remaining_quantity:
                 invalid = True
-        elif full_scope and batch.quantity != batch.remaining_quantity:
+        elif full_scope and batch.quantity + net_adjustments != batch.remaining_quantity:
+            invalid = True
+        if any(adjustment.occurred_at.date() < arrival or void_time and adjustment.occurred_at > void_time
+               for _, adjustment in stock_adjustments):
             invalid = True
         if invalid and arrival <= end:
             product["warnings"].add("inventory_history_inconsistent")
@@ -157,10 +170,12 @@ def build_activity(batches, changes, sales, totals, start, end, *, full_scope, i
                and row.before_values.get("arrived_at") != row.after_values.get("arrived_at")
                for row in changes_by_batch[batch.id]):
             product["warnings"].add("inventory_arrival_restatement")
-        if visible_receipt and start <= arrival <= end:
-            events.append({"product_id": batch.product_id, "source_id": batch.id, "batch_id": batch.id,
-                           "batch_no": batch.batch_no, "kind": "inbound", "occurred_at": batch.arrived_at,
-                           "quantity": receipt if receipt_known else None, "reference": batch.dingtalk_order_no or ""})
+        if visible_receipt and start <= arrival <= end and (gain is None or full_scope):
+            events.append({"product_id": batch.product_id, "source_id": gain.id if gain else batch.id,
+                           "batch_id": batch.id, "batch_no": batch.batch_no,
+                           "kind": "count_gain" if gain else "inbound", "occurred_at": batch.arrived_at,
+                           "quantity": receipt if receipt_known else None,
+                           "reference": f"PD-{gain.id}" if gain else batch.dingtalk_order_no or ""})
         adjustments = defaultdict(int)
         if opening_deduction and not cancelled_before_receipt:
             adjustments[arrival] -= opening_deduction
@@ -177,7 +192,16 @@ def build_activity(batches, changes, sales, totals, start, end, *, full_scope, i
                                    "batch_id": batch.id, "batch_no": batch.batch_no,
                                    "kind": "quantity_correction", "occurred_at": at,
                                    "quantity": delta, "reference": ""})
+        for line, document in stock_adjustments:
+            at = document.occurred_at
+            adjustments[at.date()] += line.quantity_delta
+            if full_scope and start <= at.date() <= end:
+                events.append({"product_id": batch.product_id, "source_id": line.id, "batch_id": batch.id,
+                               "batch_no": batch.batch_no, "occurred_at": at, "quantity": line.quantity_delta,
+                               "kind": "count_reversal" if document.reversal_of_id else "count_loss",
+                               "reference": f"PD-{document.id}"})
         balance = (original - opening_deduction + sum(delta for at, delta, _id in updates if at.date() < start)
+                   + sum(line.quantity_delta for line, document in stock_adjustments if document.occurred_at.date() < start)
                    - outbound_before) if arrival < start else 0
         if void_day and void_day < start:
             balance = 0
@@ -185,10 +209,12 @@ def build_activity(batches, changes, sales, totals, start, end, *, full_scope, i
             balance = 0
         for day in days:
             opening = balance
-            inbound = receipt if day == arrival and visible_receipt else 0
+            inbound = receipt if day == arrival and visible_receipt and gain is None else 0
             outbound = sales_by_batch[batch.id].get(day, 0)
             adjustment = adjustments[day] if day >= arrival else 0
             balance += (receipt if day == arrival else 0) + adjustment - outbound
+            if gain and day == arrival:
+                adjustment += receipt
             if balance < 0:
                 invalid = True
                 product["warnings"].add("inventory_history_inconsistent")
@@ -202,7 +228,7 @@ def build_activity(batches, changes, sales, totals, start, end, *, full_scope, i
                                "quantity": None if invalid else removed, "reference": ""})
             item = product["days"][day]
             item["inbound"] = (None if item["inbound"] is None or
-                               (day == arrival and visible_receipt and not receipt_known)
+                               (day == arrival and visible_receipt and gain is None and not receipt_known)
                                else item["inbound"] + inbound)
             item["outbound"] += outbound
             item["opening_quantity"] += opening

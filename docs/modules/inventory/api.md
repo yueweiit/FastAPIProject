@@ -24,24 +24,39 @@
 
 ### 盘点与跌价扩展
 
-`/inventory`现共8个业务端点，原4个接口保持兼容，另增加以下4个。以下读取用RequireAnyRole，保存用RequireOperator；全部校验当前角色/绑定，未来日期及1900年前日期422，非管理员历史日期403，不接受店铺参数切换范围。
+以下盘点对照读取用RequireAnyRole，录入用RequireOperator。未来日期及1900年前日期返回422，非管理员查询历史日期返回403。确认、冲销和完整调整记录见[盘点调整](#盘点调整)。
 
 | 方法/路径 | 输入 | 响应/范围 |
 | --- | --- | --- |
-| `GET /inventory/assessment` | as_of可选（默认上海今天）、keyword≤255、product_id>0、page≥1、page_size1–100默认20 | items/total/page/page_size/as_of/scope/can_write；scope为global或shared_current |
+| `GET /inventory/assessment` | as_of可选（默认上海今天）、keyword≤255、product_id>0、page≥1、page_size1–100默认20 | items/total/page/page_size/as_of/scope/can_write/can_adjust，后者仅管理员查看当天为真 |
 | `GET /inventory/assessment/export` | as_of、keyword、product_id；忽略分页参数 | 全部匹配商品xlsx；`inventory_assessment_YYYYMMDD.xlsx`，上限2000商品/10000批次 |
 | `POST /inventory/stock-counts` | InventoryCountCreate JSON | 新增不可覆盖盘点版本；相同幂等键/内容返回原记录 |
 | `GET /inventory/stock-counts` | product_id、count_date、page、page_size | 按该商品/日期分页，items/total/page/page_size；版本ID倒序 |
 
-assessment.items含product_id/sku/name/image/as_of、month_inbound/month_outbound、system_quantity、average_unit_cost、inventory_amount、impairment_amount、monthly_total_impairment_amount、book_value、product_type/safe_stock_quantity、warnings、batches、ledger_version、count及count_basis_changed。count为空表示未盘点；0不能当未填写。batches含batch_id/no、quantity、arrived_at、age_days、unit_cost、inventory_amount、impairment_amount、monthly_total_impairment_amount、store_names、store_allocations及note；店铺分摊金额非管理员仅含本人绑定店铺，不返回历史days。保存的count包含id/count_date/revision/system_quantity/actual_quantity/difference/note/created_by/created_at。
+assessment.items含product_id/sku/name/image/as_of、month_inbound/month_outbound、system_quantity、average_unit_cost、inventory_amount、impairment_amount、monthly_total_impairment_amount、book_value、product_type/safe_stock_quantity、warnings、batches、ledger_version、batch_basis_version、count及count_basis_changed。count为空表示未盘点，0为有效实盘。保存的count包含id/count_date/revision/system_quantity/actual_quantity/difference/note/created_by/created_at、可空的上海业务时间counted_at及可空的adjustment（adjustment_id、reversal_id）。batches含batch_id/no、quantity、arrived_at、age_days、unit_cost、inventory_amount、impairment_amount、monthly_total_impairment_amount、store_names、store_allocations及note。非管理员仅见绑定店铺分摊，响应不包含历史days。
 
-month_inbound沿用既有入库可见范围：viewer不包含作废批次，admin/operator保留原范围；页面和Excel一致。内部system_quantity/ledger_version仍按完整共享数量事实计算，不能随读取角色变化。逐批数量核对失败（即使SKU合计相等）时，warnings增加`inventory_assessment_quantity_mismatch`，该商品相关货币字段及批次quantity/金额、店铺分摊为null（单件成本保留已知源值）；其他商品保留已知值，Excel相关不完整合计留空。接口不新增/改名字段，不暴露内部逐批核验映射。
+month_inbound沿用入库可见范围，盘盈建批计入调整。system_quantity与ledger_version来自完整共享流水。逐批数量核对失败时，warnings增加`inventory_assessment_quantity_mismatch`，该商品相关货币字段及批次quantity、金额、店铺分摊为null，已知单件成本保留。确认后使用adjustment关联识别已调整或已冲销，旧盘点的差异继续显示原值。
 
-保存必传product_id、count_date、actual_quantity（严格JSON整数0–2147483647）、ledger_version（页面给出的64位小写十六进制）、request_key（16–64位字母数字/横线/下划线），可传previous_id（当前盘点ID，首次null）及note≤1000。客户端不得用当前显示总数自行伪造版本。差异在服务端计算；记录当时账面，不提交直接库存调整。
+保存必传product_id、count_date、actual_quantity（严格JSON整数0–2147483647）、ledger_version（页面给出的64位小写十六进制）、request_key（16–64位字母数字/横线/下划线），可传previous_id（当前盘点ID，首次null）、note≤1000及评估返回的batch_basis_version。页面提交两个版本。服务端校验版本并保存逐批依据，旧客户端省略该字段时仍保存当前逐批依据。差异由服务端计算，库存变动由确认调整产生。
 
 稳定错误：`inventory_count_schema_required`为503（表未准备，不自动DDL）；`inventory_count_conflict`/`inventory_count_untrusted`为409（版本或数量不可信）；`inventory_count_date_restricted`为403；`inventory_date_invalid`/`inventory_future_date`为422；源/导出上限复用既有inventory_sources_too_large、inventory_export_too_large、inventory_export_sources_too_large，空导出404 inventory_export_empty。保存时可能发生批次锁等待；新表唯一约束冲突整笔回滚，不调整库存。
 
-以下为原有只读接口：
+### 盘点调整
+
+以下接口均用RequireAdmin，确认和冲销各以数据库唯一键保障幂等。
+
+| 方法/路径 | 输入 | 返回 |
+| --- | --- | --- |
+| `POST /inventory/stock-counts/{count_id}/adjustment-preview` | 盘亏可传 `loss_allocations`（batch_id、quantity），盘盈传 `unit_cost`、`cost_reference` 和可选 `impairment_store_ids` | 预览版本、总量、逐批前后值及库存成本变动。盘亏附可扣减批次 |
+| `POST /inventory/stock-counts/{count_id}/adjustments` | 预览同参数，`preview_version`、`documents_checked=true`、`reason` | 已保存的原调整单和明细 |
+| `GET /inventory/stock-adjustments` | product_id、page、page_size | SKU 调整记录，按单据ID倒序分页 |
+| `GET /inventory/stock-adjustments/{id}` | 调整单ID | 调整单、对应盘点或原单及批次明细 |
+| `POST /inventory/stock-adjustments/{id}/reverse-preview` | 原调整单ID | 冲销预览，重新核对当前库存 |
+| `POST /inventory/stock-adjustments/{id}/reverse` | `preview_version`、`reason` | 冲销单及逐批反向调整明细 |
+
+金额输入为人民币，盘盈单价最多4位小数。调整单返回调整前后总量、差额、上海生效时间、操作者、原因和盘盈成本依据。明细含批次号、增减数量、批次前后余量、已确认单价、归属名称和 `provision_transfer`。正数表示准备转出，负数表示冲回，未知为null。`inventory_adjustment_count_changed`、`inventory_adjustment_preview_changed`、`inventory_adjustment_reversal_blocked` 为409。同一操作者以相同请求内容确认或冲销时返回原单，其他重复请求返回409 `inventory_adjustment_conflict` 并在detail中提供 `adjustment_id`。单笔库存销售的历史容量冲突返回409 `inventory_adjustment_history_stock`，文件导入和待确认重试在相应行显示原因。
+
+### 库存总览、日结和来源
 
 既有[inventory.py](../../../routers/inventory.py)的4个只读GET接口，批次/商品契约和写入权限不变：
 

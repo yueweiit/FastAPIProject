@@ -190,6 +190,12 @@ async def inventory_assessment_script():
                         headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"})
 
 
+@app.get("/inventory-adjustments.js", include_in_schema=False)
+async def inventory_adjustments_script():
+    return FileResponse(BASE_DIR / "static" / "inventory-adjustments.js", media_type="text/javascript",
+                        headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"})
+
+
 @app.get("/inventory-allocations.js", include_in_schema=False)
 async def inventory_allocations_script():
     return FileResponse(BASE_DIR / "static" / "inventory-allocations.js", media_type="text/javascript",

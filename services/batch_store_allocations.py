@@ -209,7 +209,8 @@ def _opening_units(replay, batch, rule):
         return balance.impairment_units
     accrued = replay.accrued_units(batch.id, date.min, start)
     written = replay.written_off_units(batch.id, date.min, start)
-    return None if accrued is None or written is None else accrued - written
+    counted = replay.adjustment_units(batch.id, date.min, start)
+    return None if None in (accrued, written, counted) else accrued - written - counted
 
 
 def _ambiguous_writeoff(replay, batch, store_id, start, end):
@@ -262,6 +263,29 @@ def has_unassigned_provision(replay, batch, start, end):
         for left, right, rule in rule_segments(batch, start, end))
 
 
+def allocated_count_provision_period(replay, batch, store_id, start, end):
+    """从合计准备转出中分离盘点份额，与销售转销和期末余额使用同一累计分摊。"""
+    total = Decimal(0)
+    for left, right, rule in rule_segments(batch, start, end):
+        if store_id not in {store["id"] for store in rule.stores}:
+            continue
+        baseline = _segment_start(batch, rule)
+        share = lambda units: allocated_batch_amount(batch.unit_cost * units, batch, store_id, stores=rule.stores)
+        written_before = replay.written_off_units(batch.id, baseline, left)
+        written_after = replay.written_off_units(batch.id, baseline, right)
+        count_before = replay.adjustment_units(batch.id, baseline, left)
+        count_after = replay.adjustment_units(batch.id, baseline, right)
+        if None in (written_before, written_after, count_before, count_after):
+            segment = replay.adjustment_units(batch.id, left, right)
+            if segment is None:
+                return None
+            total += share(segment)
+        else:
+            total += (share(written_after + count_after) - share(written_after)
+                      - share(written_before + count_before) + share(written_before))
+    return total
+
+
 def allocated_provision_balance(replay, batch, store_id, day, units):
     rule = rule_at(batch, day)
     share = lambda value: allocated_batch_amount(value, batch, store_id, stores=rule.stores)
@@ -271,10 +295,11 @@ def allocated_provision_balance(replay, batch, store_id, day, units):
     start = _segment_start(batch, rule)
     accrued = replay.accrued_units(batch.id, start, end)
     written = replay.written_off_units(batch.id, start, end)
+    counted = replay.adjustment_units(batch.id, start, end)
     opening = _opening_units(replay, batch, rule)
-    if accrued is None or written is None or opening is None:
+    if None in (accrued, written, counted, opening):
         return share(batch.unit_cost * units)
-    return share(batch.unit_cost * (opening + accrued)) - share(batch.unit_cost * written)
+    return share(batch.unit_cost * (opening + accrued)) - share(batch.unit_cost * (written + counted))
 
 
 def allocated_provision_transfers(replay, batch, store_id, start, end):

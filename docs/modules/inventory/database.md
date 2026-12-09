@@ -1,6 +1,6 @@
 # 入库模块数据表
 
-本模块维护 inventory_batches、batch_change_logs、batch_impairment_stores、两张按日归属历史表及inventory_stock_counts；历史消耗记录的字段见[销售数据库](../sales/database.md)，月末引用见[报表数据库](../reports/database.md)。
+本模块维护入库批次、批次日志、跌价归属、实盘记录和盘点调整流水。销售消耗字段见[销售数据库](../sales/database.md)，月末引用见[报表数据库](../reports/database.md)。
 
 ## inventory_stock_counts
 
@@ -15,6 +15,8 @@
 | system_quantity | BigInteger非空 | 保存时可信的账面数量 |
 | actual_quantity | BigInteger非空 | 人工实盘数；应用校验0–2147483647 |
 | ledger_version | String(64)非空 | 截至盘点日数量日结与警示的SHA256，不含凭据 |
+| batch_basis_version | String(64)可空 | 截止日逐批到货时间和结存的SHA256，旧版本无依据时为空 |
+| counted_at | DateTime可空 | 当天实盘记录时的上海业务时间，用于调整后的补录界线 |
 | request_key | String(64)非空唯一 | 请求幂等标识 |
 | note | String(1000)非空，ORM默认空串 | 盘点备注 |
 | created_by | Integer非空/FK users.id | 操作人 |
@@ -22,7 +24,15 @@
 
 difference为actual_quantity−system_quantity的只读派生字段，不另存；查询库存变化时保留原记录。InnoDB/utf8mb4，商品/日期/版本唯一及请求键唯一兜底。无历史回填；[离线DDL脚本](../../../migrations/add_inventory_stock_counts.py)仅生成SQL，不连库。普通查询/保存发现缺表返回503；应用启动init_db也有建表及其他迁移/快照副作用，不作为只读预检，不自动执行生产DDL。
 
-本地状态（2026-10-29核验）：`127.0.0.1:3309 / inventory_fifo_test`已存在此表，11个字段的类型/非空约束、主键、两个唯一约束、products/users外键及InnoDB/utf8mb4均与模型一致，无需重复建表。真实录入/保存/历史/导出及临时数据清理的核验结果统一见[运行说明](../../../PROJECT_RUNBOOK.md#库存盘点与跌价2026-10-29)。此状态不代表生产或其他数据库已准备。
+2026-10-29本地核验覆盖旧版盘点表的11个字段。已存在的旧表需按[结构准备](../../../PROJECT_RUNBOOK.md#盘点调整结构准备)补充可空列，历史结构核验见[本地盘点记录](../../../PROJECT_RUNBOOK.md#库存盘点与跌价2026-10-29)。
+
+## inventory_adjustments 与 inventory_adjustment_lines
+
+`inventory_adjustments` 按商品保存调整单。`stock_count_id` 唯一并引用盘点版本，冲销单以唯一的 `reversal_of_id` 引用原单。`occurred_at` 为上海业务时间。`before_quantity`、`after_quantity` 使用BigInteger，保存当时的商品总量，另保存操作人ID及姓名、原因和成本依据。可空 `request_fingerprint` 为操作者及确认/冲销请求的SHA256，用于核验重试是否与原单一致。
+
+`inventory_adjustment_lines` 的调整单与批次组合唯一。批次外键及批次号用于追溯，`quantity_delta`、`before_quantity`、`after_quantity` 保存逐批变动。`unit_cost` 以DECIMAL(12,4)保存入账单价，`store_names`保存归属名称快照，`provision_transfer`为可空DECIMAL(22,4)。正数表示准备转出，负数表示冲回。原盘盈正数行对应新批次，回放从该批的入库数量建立基数。其余行作为数量事件。
+
+可空 `sale_detail_watermark` 记录调整时批次已经过账的最大销售成本明细ID，无明细时为0，用于同批同秒回放排序。旧单空值沿用销售在调整之前的顺序。两表采用InnoDB及utf8mb4，追加保存。重复提交由唯一键兜底，业务库存及流水同事务写入。[离线DDL生成脚本](../../../migrations/add_inventory_adjustments.py)支持新增与扩列，原记录按可空字段兼容。
 
 ## inventory_batches
 

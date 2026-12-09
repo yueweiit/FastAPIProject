@@ -152,6 +152,16 @@
 
 以上离线DDL及以下准备步骤适用于尚未具备此表的环境，已核验的本地测试库无需重复建表。执行DDL前核实获准环境与products/users父表；数据库准备完成后再同步models/schemas、routers/inventory.py、services/inventory_assessment.py、services/inventory_export.py、main.py静态入口、两份HTML及两份库存脚本。缺结构接口返回503和明确提示，不自动迁移。8010仍由用户手动重启；生产DDL/部署需另行授权。记录表一旦有正式盘点数据，不通过删表回滚；可回退页面并保留记录，待兼容版本恢复。
 
+## 盘点调整结构准备
+
+盘点确认依赖 `inventory_adjustments` 和 `inventory_adjustment_lines`。按授权核对目标库、盘点和批次父表、索引及外键后准备结构，再同步新后端与两份首页。两表一旦有库存调整记录，运行版本必须继续读取相同流水，否则日结和批次余量会失配。生产回退应保留调整记录并使用能读取调整流水的版本。
+
+```powershell
+.\.venv\Scripts\python.exe migrations/add_inventory_adjustments.py --write-sql output/inventory_adjustments.sql
+```
+
+命令默认离线生成两张调整表的建表 SQL。既有旧版 `inventory_stock_counts` 缺少 `counted_at`、`batch_basis_version` 时，加 `--upgrade-stock-counts` 生成两列的 `ALTER TABLE`。两张调整表已存在但缺少 `request_fingerprint`、`sale_detail_watermark` 时，加 `--upgrade-adjustments` 生成增量 SQL。两组缺列同时存在时可组合参数。全新环境由盘点表的生成脚本创建完整字段，再准备调整表。先核对各表当前列，再执行获准目标库所需的 SQL。历史记录保留空值。表结构和库存生效口径见[库存字典](docs/modules/inventory/database.md#inventory_adjustments-与-inventory_adjustment_lines)及[盘点调整](docs/modules/inventory/workflow.md#确认盘点调整)。
+
 ## 销售台账导出（2026-10-29）
 
 2026-11-02导入冲突修复：同订单/SKU的纯运费调整或净商品额为0的退款冲账只保存结算，正常商品销售才FIFO出库；使用既有raw_data的应用元字段区分，公共财务查询统一纳入金额。真实重复货品销售在写入前返回行号，原order_claim唯一约束与事务回滚保留。识别条件及日期口径见[销售导入](docs/modules/sales/workflow.md#文件导入)。无DDL或历史改写；需加载routers/sales.py、services/financial_facts.py及字段说明JSON，由用户手动重启8010并刷新。本次验证使用隔离SQLite/ASGI，真实文件只在内存副本试导入，汇率使用测试值校验流程，不代表实际财务金额验收；没有在业务库重新导入。

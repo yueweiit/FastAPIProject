@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from openpyxl import Workbook
 
-from models import Sale, SaleCostDetail
+from models import InventoryAdjustment, InventoryAdjustmentLine, InventoryBatch, Sale, SaleCostDetail
 from routers.sales import (
     _allocate_available_stock,
     _build_sale_response,
@@ -388,13 +388,20 @@ class _FakeResult:
     def scalars(self):
         return _FakeScalars(self._values)
 
+    def all(self):
+        return self._values
+
 
 class _FakeDb:
     def __init__(self, batches):
         self.batches = batches
         self.added = []
 
-    async def execute(self, _statement):
+    async def execute(self, statement):
+        model = statement.column_descriptions[0]["entity"]
+        if model in (InventoryAdjustment, InventoryAdjustmentLine):
+            return _FakeResult([])
+        assert model is InventoryBatch
         return _FakeResult(self.batches)
 
     def add(self, value):

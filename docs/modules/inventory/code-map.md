@@ -22,6 +22,7 @@
 | SKU 下拉 | loadBatchSkuOptions、loadProductOptions | list_product_options | products |
 | 库存总览/预警 | InventoryWorkspace.open、refresh、render | inventory.overview；复用products.list_products | 活动批次余量及有效成本 |
 | 盘点/跌价页签、批次及导出 | static/inventory-assessment.js | inventory.assessment/export_assessment；services/inventory_assessment.py | 既有日结/持有期间准备及库存盘点版本；services/inventory_export.py格式化 |
+| 确认盘点差异、调整记录、冲销 | static/inventory-adjustments.js | routers/inventory.py；services/inventory_adjustments.py | 调整单和批次余量同事务，services/inventory_adjustment_ledger.py供日结、准备回放及历史单据校验使用 |
 | 保存/查询盘点历史 | InventoryAssessment内save/history | inventory.save_stock_count/stock_counts；quantity_basis/latest_counts | inventory_stock_counts；按FIFO顺序锁批次重验数量，幂等/乐观版本/唯一约束 |
 | 历史逐批核对/权限入库 | 同一盘点页及Excel | inventory_activity.build_activity(batch_balances)、quantity_basis的入库事件、assessment_rows(include_voided_receipts) | 内部逐批余量和完整数量版本；viewer仅展示可见入库，抵消更正不能确认错误历史金额 |
 | 每日进出/三种视图 | inventory-workspace.js | inventory.daily、product_page、activity_data | inventory_activity.load_activity_sources/build_activity |

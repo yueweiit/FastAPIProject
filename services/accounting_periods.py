@@ -9,6 +9,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from models import (
     AccountingPeriod,
+    InventoryAdjustment,
+    InventoryAdjustmentLine,
     InventoryBatch,
     InventoryPeriodSnapshot,
     Product,
@@ -89,16 +91,22 @@ async def _snapshot_rows(
         )
     ).all()
     deducted_by_batch = {row.batch_id: int(row.deducted_quantity) for row in deductions}
+    net_adjustments = dict((await db.execute(select(InventoryAdjustmentLine.batch_id,
+        func.sum(InventoryAdjustmentLine.quantity_delta)).join(InventoryAdjustment)
+        .where(InventoryAdjustmentLine.batch_id.in_(batch_ids), InventoryAdjustment.occurred_at < cutoff,
+               (InventoryAdjustment.stock_count_id.is_(None)) | (InventoryAdjustmentLine.quantity_delta < 0))
+        .group_by(InventoryAdjustmentLine.batch_id))).all())
+    quantities = {batch.id: max(0, batch.quantity - deducted_by_batch.get(batch.id, 0) + int(net_adjustments.get(batch.id, 0)))
+                  for batch, *_ in batch_rows}
 
     layers = []
     for batch, store_id, product_type, safe_stock_quantity in batch_rows:
-        quantity = max(0, int(batch.quantity) - deducted_by_batch.get(batch.id, 0))
         layers.append(InventoryLayer(
             batch_id=batch.id,
             product_id=batch.product_id,
             store_id=store_id,
             arrived_at=batch.arrived_at.date(),
-            quantity=quantity,
+            quantity=quantities[batch.id],
             product_type=product_type,
             safe_stock_quantity=safe_stock_quantity,
             rules=tuple(rules_by_product.get(batch.product_id, [])),
@@ -107,7 +115,7 @@ async def _snapshot_rows(
     impairments = batch_impairments(layers, period.period_end)
     snapshots = []
     for batch, store_id, _product_type, _safe_stock_quantity in batch_rows:
-        quantity = max(0, int(batch.quantity) - deducted_by_batch.get(batch.id, 0))
+        quantity = quantities[batch.id]
         unit_cost = Decimal(batch.unit_cost or 0)
         impairment = impairments.get(batch.id)
         impairment_rate = impairment.rate if impairment else Decimal("0")

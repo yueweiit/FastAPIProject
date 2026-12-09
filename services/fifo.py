@@ -4,10 +4,13 @@ from collections.abc import Collection
 from datetime import datetime
 from decimal import Decimal
 
+from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models import InventoryBatch, Sale, SaleCostDetail, Store
+from services.inventory_adjustment_ledger import (HISTORICAL_STOCK_MESSAGE, business_now, load_reversal_stock_limits,
+                                                   require_after_adjustment)
 
 
 class InsufficientStockError(Exception):
@@ -52,9 +55,10 @@ async def fifo_sell(
     store_id: int | None = None,
     commit: bool = True,
     *, claim_order: bool = True,
+    adjustment_checked: bool = False,
 ) -> tuple[Sale, list[dict]]:
     if sold_at is None:
-        sold_at = datetime.now()
+        sold_at = business_now()
 
     # Sale的店铺外键也会加共享锁；提前取得，统一Store→库存的锁序。
     # 导入已持有同店铺锁；保留的单笔销售入口也不能在扣库后才等待Store。
@@ -63,6 +67,8 @@ async def fifo_sell(
 
     # 锁住当前库存批次，等前一个销售事务提交后再读取最新剩余数量。
     batches = await lock_fifo_batches(db, [product_id])
+    if not adjustment_checked:
+        await require_after_adjustment(db, product_id, sold_at)
     # 按自然日核算；销售日之后才到货的库存不能用于历史销售。
     batches = [batch for batch in batches if batch.arrived_at.date() <= sold_at.date()]
 
@@ -90,8 +96,14 @@ async def fifo_sell(
             "unit_cost": batch.unit_cost,
         })
         total_cost += batch.unit_cost * take
-        batch.remaining_quantity -= take
         remaining_to_sell -= take
+
+    if not adjustment_checked:
+        limits = await load_reversal_stock_limits(db, batches, sold_at, lock=True)
+        if limits and not limits.reserve({d["batch_id"]: d["quantity"] for d in cost_details}, sold_at.replace(tzinfo=None)):
+            raise HTTPException(409, detail={"code": "inventory_adjustment_history_stock", "message": HISTORICAL_STOCK_MESSAGE})
+    for batch, detail in zip(batches, cost_details):
+        batch.remaining_quantity -= detail["quantity"]
 
     # 3. 计算利润
     profit = selling_price * quantity - total_cost - platform_fee
