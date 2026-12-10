@@ -60,15 +60,28 @@ def require_store_selection(stores):
             "message": "请至少选择一家跌价归属店铺后再保存。"})
 
 
+async def load_stores_by_id(db, ids, *, lock):
+    if not ids:
+        return {}
+    stmt = select(Store).where(Store.id.in_(sorted(set(ids)))).order_by(Store.id).execution_options(populate_existing=True)
+    stores = (await db.execute(stmt.with_for_update(read=True) if lock else stmt)).scalars().all()
+    return {store.id: store for store in stores}
+
+
+def validate_selected_stores(stores_by_id, ids, *, existing=()):
+    ids = sorted(set(ids))
+    stores = [stores_by_id[store_id] for store_id in ids if store_id in stores_by_id]
+    if len(stores) != len(ids) or any(not store.is_active and store.id not in existing for store in stores):
+        raise HTTPException(422, detail={"code": "batch_impairment_store_invalid", "message": "请选择存在且启用的跌价归属店铺。"})
+    return [{"id": store.id, "name": store.name, "is_active": store.is_active} for store in stores]
+
+
 async def validate_stores(db, ids, *, existing=(), required=True, lock=True):
     ids = sorted(set(ids))
     if required:
         require_store_selection(ids)
-    stmt = select(Store).where(Store.id.in_(ids)).order_by(Store.id).execution_options(populate_existing=True)
-    stores = (await db.execute(stmt.with_for_update(read=True) if lock else stmt)).scalars().all() if ids else []
-    if len(stores) != len(ids) or any(not store.is_active and store.id not in existing for store in stores):
-        raise HTTPException(422, detail={"code": "batch_impairment_store_invalid", "message": "请选择存在且启用的跌价归属店铺。"})
-    return [{"id": store.id, "name": store.name, "is_active": store.is_active} for store in stores]
+    stores_by_id = await load_stores_by_id(db, ids, lock=lock)
+    return validate_selected_stores(stores_by_id, ids, existing=existing)
 
 
 async def lock_edit_stores(db, batch_ids, requested_ids):

@@ -183,6 +183,22 @@ class AuditRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rows()[0].actor_username,'actor')
         self.assertEqual(self.rows()[0].module,'accounts')
 
+    async def test_inventory_adjustment_grant_and_revocation_are_audited(self):
+        self.session.add(User(id=2, username='operator', role='operator', password_hash='fixture-only'))
+        self.session.commit()
+        field = 'can_confirm_inventory_adjustment'
+        for enabled in (True, False):
+            response = await self.client.put('/auth/users/2/inventory-adjustment-permission', json={field: enabled})
+            self.assertEqual(response.status_code, 200, response.text)
+        logs = self.rows()
+        self.assertEqual(len(logs), 2)
+        for log, enabled in zip(logs, (True, False)):
+            self.assertEqual((log.module, log.action, log.actor_id, log.entity_id),
+                             ('accounts', 'set_stock_adjustment_permission', 1, 2))
+            self.assertLessEqual(len(log.action), BusinessOperationLog.__table__.c.action.type.length)
+            self.assertIs(log.before_values[field], not enabled)
+            self.assertIs(log.after_values[field], enabled)
+
     async def test_batch_creation_and_mapping_components_share_action_group_and_keep_all_values(self):
         self.session.add(Product(id=1,sku='P',name='商品'));self.session.commit()
         response=await self.client.post('/batches',json={'product_id':1,'quantity':10,'purchase_price':'3.33','shipping_cost':'10','arrived_at':'2026-09-01T00:00:00'})

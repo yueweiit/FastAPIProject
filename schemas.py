@@ -103,6 +103,7 @@ class UserResponse(BaseModel):
     username: str
     role: str
     is_active: bool = True
+    can_confirm_inventory_adjustment: bool = False
     store_id: int | None = None
     store_name: str | None = None
     created_at: datetime

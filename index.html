@@ -1199,7 +1199,7 @@
             <div class="flex-between"><h3>用户列表</h3><button class="btn btn-secondary" onclick="loadUsers()">刷新</button></div>
             <div class="table-scroll">
             <table>
-                <thead><tr><th>ID</th><th>用户名</th><th>角色</th><th>状态</th><th>绑定店铺</th><th>创建时间</th><th>操作</th></tr></thead>
+                <thead><tr><th>ID</th><th>用户名</th><th>角色</th><th>状态</th><th>绑定店铺</th><th id="inventory-adjustment-permission-label" scope="col"></th><th>创建时间</th><th>操作</th></tr></thead>
                 <tbody id="users-tbody"></tbody>
             </table>
             </div>
@@ -1244,6 +1244,8 @@ let CURRENT_USER = '';
 let CURRENT_USER_ID = 0;
 let AUTH_CSRF = '';
 let AUTH_CONFIG = {local_enabled: false, sso_available: false};
+let usersListRequestId = 0;
+const pendingInventoryAdjustmentPermissions = new Map();
 function clearLegacyAuth() {
     ['latingo_token', 'latingo_role', 'latingo_user', 'latingo_user_id'].forEach(key => localStorage.removeItem(key));
 }
@@ -1259,6 +1261,9 @@ function authText(key) {
         authLoginFailed: '登录失败，请稍后重试。',
         authSessionMissing: '登录后未能保存登录状态，请检查浏览器 Cookie 设置。局域网 HTTP 测试须启用指定来源配置；正式环境请使用 HTTPS。',
         authProductsLoadFailed: '已登录，但商品列表加载失败，请刷新页面重试。',
+        inventoryAdjustmentPermission: '确认盘点调整',
+        inventoryAdjustmentPermissionHelp: '运营账号绑定启用的店铺后可使用此权限。',
+        inventoryAdjustmentPermissionSaved: '已更新确认盘点调整权限。',
     }};
     return (messages[document.documentElement.lang] || messages['zh-CN'])[key];
 }
@@ -1437,6 +1442,8 @@ function handleSessionExpired() {
     resetStoreProfitLossState();
     clearLegacyAuth();
     AUTH_CSRF = ''; CURRENT_ROLE = ''; CURRENT_USER = ''; CURRENT_USER_ID = 0;
+    usersListRequestId++;
+    pendingInventoryAdjustmentPermissions.clear();
     if (typeof window !== 'undefined') {
         window.InventoryWorkspace?.reset();
         window.SalesExport?.reset();
@@ -1507,10 +1514,21 @@ async function adminCreateUser() {
 }
 
 async function loadUsers() {
-    const [list, stores] = await Promise.all([
-        api('GET', '/auth/users'),
-        api('GET', '/finance-masters/stores'),
-    ]);
+    const requestId = ++usersListRequestId;
+    const adminId = CURRENT_USER_ID;
+    const csrf = AUTH_CSRF;
+    const isCurrent = () => requestId === usersListRequestId && isAdmin() && CURRENT_USER_ID === adminId && AUTH_CSRF === csrf;
+    let list, stores;
+    try {
+        [list, stores] = await Promise.all([
+            api('GET', '/auth/users', undefined, {isCurrent, cache: 'no-store'}),
+            api('GET', '/finance-masters/stores', undefined, {isCurrent}),
+        ]);
+    } catch (error) {
+        if (isCurrent()) showMsg(escapeHtml(error.message), false);
+        return;
+    }
+    if (!isCurrent()) return;
     const storesTbody = document.getElementById('stores-tbody');
     storesTbody.innerHTML = stores.length
         ? stores.map(store => `<tr>
@@ -1519,7 +1537,11 @@ async function loadUsers() {
         </tr>`).join('')
         : '<tr><td colspan="2" class="empty">暂无店铺</td></tr>';
     const tbody = document.getElementById('users-tbody');
-    if (!list.length) { tbody.innerHTML = '<tr><td colspan="7" class="empty">暂无用户</td></tr>'; return; }
+    const permissionLabel = document.getElementById('inventory-adjustment-permission-label');
+    const permissionName = authText('inventoryAdjustmentPermission');
+    permissionLabel.textContent = permissionName;
+    permissionLabel.title = authText('inventoryAdjustmentPermissionHelp');
+    if (!list.length) { tbody.innerHTML = '<tr><td colspan="8" class="empty">暂无用户</td></tr>'; return; }
     tbody.innerHTML = list.map(u => {
         const roleLabel = u.role==='admin'?'管理员':u.role==='operator'?'运营':'查看者';
         const tagClass = u.role==='admin'?'tag-red':u.role==='operator'?'tag-blue':'tag-green';
@@ -1530,11 +1552,19 @@ async function loadUsers() {
             : `<select onchange="bindUserStore(${u.id}, this.value)" style="font-size:var(--font-size-small);padding:5px 8px;border:1px solid #ddd;border-radius:4px;min-width:150px">
                 <option value="">未绑定</option>${storeOptions}
             </select>`;
+        const savingPermission = pendingInventoryAdjustmentPermissions.get(u.id);
+        const canConfirmAdjustment = savingPermission?.enabled ?? (u.can_confirm_inventory_adjustment === true);
+        const adjustmentPermissionControl = u.role === 'operator'
+            ? `<input type="checkbox" id="user-inventory-adjustment-permission-${u.id}"
+                aria-label="${escapeHtml(`${permissionName} · ${u.username}`)}" onchange="setInventoryAdjustmentPermission(${u.id}, this)"
+                ${canConfirmAdjustment ? 'checked' : ''} ${savingPermission ? 'disabled' : ''}>`
+            : '—';
         return `<tr>
             <td>${u.id}</td><td><strong>${escapeHtml(u.username)}</strong></td>
             <td><span class="tag ${tagClass}" id="role-${u.id}">${roleLabel}</span></td>
             <td><span class="tag ${u.is_active ? 'tag-blue' : 'tag-red'}">${u.is_active ? '启用' : '已停用'}</span></td>
             <td>${storeControl}</td>
+            <td>${adjustmentPermissionControl}</td>
             <td>${u.created_at?.slice(0,16)}</td>
             <td style="display:flex;gap:4px;flex-wrap:wrap">
                 ${!isSelf ? `
@@ -1551,6 +1581,39 @@ async function loadUsers() {
             </td>
         </tr>`;
     }).join('');
+}
+
+async function setInventoryAdjustmentPermission(userId, checkbox) {
+    if (!isAdmin() || pendingInventoryAdjustmentPermissions.has(userId)) return;
+    const save = {enabled: checkbox.checked};
+    const adminId = CURRENT_USER_ID;
+    const csrf = AUTH_CSRF;
+    const isCurrent = () => isAdmin() && CURRENT_USER_ID === adminId && AUTH_CSRF === csrf
+        && pendingInventoryAdjustmentPermissions.get(userId) === save;
+    pendingInventoryAdjustmentPermissions.set(userId, save);
+    let checked = checkbox.defaultChecked;
+    checkbox.disabled = true;
+    try {
+        const result = await api('PUT', `/auth/users/${userId}/inventory-adjustment-permission`,
+            {can_confirm_inventory_adjustment: save.enabled}, {isCurrent});
+        if (!isCurrent()) return;
+        checked = result.can_confirm_inventory_adjustment;
+        showMsg(authText('inventoryAdjustmentPermissionSaved'));
+    } catch (error) {
+        if (isCurrent()) showMsg(escapeHtml(error.message), false);
+    } finally {
+        const stillCurrent = isCurrent();
+        if (pendingInventoryAdjustmentPermissions.get(userId) === save) pendingInventoryAdjustmentPermissions.delete(userId);
+        if (stillCurrent) {
+            const currentCheckbox = document.getElementById(`user-inventory-adjustment-permission-${userId}`);
+            if (currentCheckbox) {
+                currentCheckbox.checked = checked;
+                currentCheckbox.defaultChecked = checked;
+                currentCheckbox.disabled = false;
+            }
+            await loadUsers();
+        }
+    }
 }
 
 async function setUserActive(userId, active) {

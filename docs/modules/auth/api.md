@@ -16,6 +16,7 @@
 | `PUT /auth/users/{user_id}/store` | update_user_store | admin | UpdateUserStoreRequest | ok、store_id、store_name |
 | `PUT /auth/users/{user_id}/status` | update_user_status | admin，不可自停用 | is_active | ok、is_active |
 | `PUT /auth/users/{user_id}/role` | update_user_role | admin，不可改自己 | UpdateRoleRequest | ok |
+| `PUT /auth/users/{user_id}/inventory-adjustment-permission` | update_inventory_adjustment_permission | admin，目标为 operator | `can_confirm_inventory_adjustment`（布尔值） | `ok`、`can_confirm_inventory_adjustment` |
 | `PUT /auth/users/{user_id}/password` | reset_user_password | admin | PasswordRequest | ok；撤销目标 Cookie 会话 |
 | `PUT /auth/me/password` | change_my_password | 当前用户 | PasswordRequest | ok；撤销本人 Cookie 会话 |
 | `DELETE /auth/users/{user_id}` | delete_user | admin，不可自删 | user_id | ok |
@@ -24,9 +25,10 @@
 ## 请求与兼容契约
 
 - LoginRequest：username、password；JSON 仍返回 token、user_id、username、role，保留传统客户端。新页面不保存或使用这个 JWT。模式 eims 即使界面被绕过也返回 403；账号停用、密码错误或密码在会话创建前变更返回 401。
-- CreateUserRequest：username、password、role（默认 operator）；用户名不能为空且唯一，密码至少三位。UserResponse 增加 is_active，保留 id、username、role、store_id、store_name、created_at。
+- CreateUserRequest：username、password、role（默认 operator）；用户名不能为空且唯一，密码至少三位。UserResponse 包含 id、username、role、is_active、store_id、store_name、created_at 及默认关闭的 `can_confirm_inventory_adjustment`。
 - UpdateUserStoreRequest：store_id，可空解绑；非管理员仅绑定启用店铺。
-- UpdateRoleRequest：role 为 admin/operator/viewer；提升 admin 清空绑定。
+- UpdateRoleRequest 接受 admin/operator/viewer。角色发生变化时清除盘点调整授权。提升 admin 时清空绑定。
+- 设置盘点调整权限使用严格 JSON 布尔值。目标缺失返回404，目标角色非运营返回400 `inventory_adjustment_permission_role`。有效店铺与本人范围在[盘点调整接口](../inventory/api.md#盘点调整)校验。
 - UpdateUserStatusRequest：is_active 布尔；停用在同一事务撤销该用户所有 Cookie 会话，不删除业务记录。
 - PasswordRequest：new_password、可选 old_password；自助修改要求正确旧密码，管理员重置不使用它。传统 JWT 没有统一吊销机制。
 - me 保留 id、username、role、store_id，新增 is_active、auth_source（local/eims/bearer）、csrf_token。Bearer 请求的 csrf_token 为 null；CSRF 不是身份令牌，不可替代 Cookie。

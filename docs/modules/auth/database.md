@@ -11,6 +11,7 @@
 | password_hash | String(255) | 否 | bcrypt 哈希，不复制实际内容 |
 | role | String(16) | 否 | Python 默认 operator；合法值由路由校验 |
 | is_active | Boolean | 否 | Python/数据库默认 true；旧库兼容迁移默认启用 |
+| can_confirm_inventory_adjustment | Boolean | 否 | 运营的盘点调整授权，Python/数据库默认 false。启动迁移补列，角色变更清除授权 |
 | store_id | Integer | 是 | 当前店铺，索引，外键 stores.id |
 | created_at | DateTime | 否 | 数据库 func.now() |
 

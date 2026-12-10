@@ -5,10 +5,12 @@ from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
-from models import InventoryAdjustment, InventoryAdjustmentLine, InventoryBatch, InventoryStockCount, Product, SaleCostDetail
+from models import (InventoryAdjustment, InventoryAdjustmentLine, InventoryBatch, InventoryStockCount, Product,
+                    SaleCostDetail, Store, User)
 from services.batch_impairment_history import initialize_unassigned, load_rules, rule_at
 from services.batch_store_allocations import (AssignedBatch, batch_default_stores, load_batch_store_allocations,
-                                              replace_stores, validate_stores, with_batch_default_store)
+                                              load_stores_by_id, replace_stores, validate_selected_stores,
+                                              validate_stores, with_batch_default_store)
 from services.cost_layers import invalidate_finance_cache, load_cost_layers, unit_adjustment
 from services.inventory_adjustment_ledger import business_now, lock_inventory_count_batches
 from services.inventory_assessment import count_basis_matches, latest_counts, quantity_basis
@@ -24,16 +26,41 @@ def reject(code, message, status=409):
     raise HTTPException(status, detail={"code": code, "message": message})
 
 
-async def _count(db, count_id):
+def _reject_adjustment_access():
+    reject("inventory_adjustment_restricted", "需要确认盘点调整权限和有效的绑定店铺。", 403)
+
+
+def _has_adjustment_grant(user):
+    return (user.role == "operator" and user.store_id is not None
+            and getattr(user, "can_confirm_inventory_adjustment", False))
+
+
+async def can_access_inventory_adjustments(db, user):
+    if user.role == "admin":
+        return True
+    if not _has_adjustment_grant(user):
+        return False
+    return (await db.scalar(select(Store.id).where(Store.id == user.store_id, Store.is_active.is_(True)))) is not None
+
+
+async def inventory_adjustment_actor_scope(db, user) -> int | None:
+    if not await can_access_inventory_adjustments(db, user):
+        _reject_adjustment_access()
+    return None if user.role == "admin" else user.id
+
+
+async def _count(db, count_id, actor_scope=None):
     count = await db.get(InventoryStockCount, count_id)
     if count is None:
         reject("inventory_count_missing", "盘点记录不存在。", 404)
+    if actor_scope is not None and count.created_by != actor_scope:
+        reject("inventory_adjustment_count_restricted", "只能确认本人录入的盘点。", 403)
     return count
 
 
-async def _document(db, adjustment_id):
+async def _document(db, adjustment_id, actor_scope=None):
     document = await db.get(InventoryAdjustment, adjustment_id)
-    if document is None:
+    if document is None or (actor_scope is not None and document.actor_id != actor_scope):
         reject("inventory_adjustment_missing", "调整单不存在。", 404)
     return document
 
@@ -134,8 +161,9 @@ async def _plan_count(db, count, data, batches, stores, day):
                   store_ids=data.impairment_store_ids)
 
 
-async def preview_count_adjustment(db, count_id, data):
-    count = await _count(db, count_id)
+async def preview_count_adjustment(db, count_id, data, user):
+    actor_scope = await inventory_adjustment_actor_scope(db, user)
+    count = await _count(db, count_id, actor_scope)
     if await db.scalar(select(InventoryAdjustment.id).where(InventoryAdjustment.stock_count_id == count_id)):
         reject("inventory_adjustment_already_posted", "该盘点已生成调整单，请打开调整记录。")
     stores = await validate_stores(db, data.impairment_store_ids, required=False)
@@ -180,8 +208,8 @@ def _adjustment_value(row, reversal_id=None, stock_count_id=None):
             "cost_reference": row.cost_reference}
 
 
-async def adjustment_detail(db, adjustment_id):
-    row = await _document(db, adjustment_id)
+async def adjustment_detail(db, adjustment_id, *, actor_scope=None):
+    row = await _document(db, adjustment_id, actor_scope)
     reversal_id = await db.scalar(select(InventoryAdjustment.id).where(InventoryAdjustment.reversal_of_id == row.id))
     origin_count = (await db.scalar(select(InventoryAdjustment.stock_count_id).where(
         InventoryAdjustment.id == row.reversal_of_id))) if row.reversal_of_id else row.stock_count_id
@@ -194,11 +222,13 @@ async def adjustment_detail(db, adjustment_id):
     return {**_adjustment_value(row, reversal_id, origin_count), "lines": items}
 
 
-async def adjustment_page(db, product_id, page, page_size):
-    condition = InventoryAdjustment.product_id == product_id
-    total = await db.scalar(select(func.count()).select_from(InventoryAdjustment).where(condition))
+async def adjustment_page(db, product_id, page, page_size, *, actor_scope=None):
+    conditions = [InventoryAdjustment.product_id == product_id]
+    if actor_scope is not None:
+        conditions.append(InventoryAdjustment.actor_id == actor_scope)
+    total = await db.scalar(select(func.count()).select_from(InventoryAdjustment).where(*conditions))
     page = min(page, max(1, (total + page_size - 1) // page_size))
-    rows = (await db.execute(select(InventoryAdjustment).where(condition)
+    rows = (await db.execute(select(InventoryAdjustment).where(*conditions)
         .order_by(InventoryAdjustment.id.desc()).offset((page - 1) * page_size).limit(page_size))).scalars().all()
     ids = [row.id for row in rows]
     reversals = dict((await db.execute(select(InventoryAdjustment.reversal_of_id, InventoryAdjustment.id).where(
@@ -290,20 +320,36 @@ async def _post(db, *, product_id, batches, plan, now, actor_id, actor_name, rea
 
 
 async def confirm_count_adjustment(db, count_id, data, user):
+    actor_scope = await inventory_adjustment_actor_scope(db, user)
     actor_id, actor_name = user.id, user.username
-    product_id = (await _count(db, count_id)).product_id
+    actor_store_id = user.store_id if actor_scope is not None else None
+    product_id = (await _count(db, count_id, actor_scope)).product_id
     fingerprint = _request_fingerprint(data, actor_id)
     duplicate = select(InventoryAdjustment.id, InventoryAdjustment.request_fingerprint).where(
         InventoryAdjustment.stock_count_id == count_id)
     if existing := await _matching_document(db, duplicate, fingerprint):
         return await adjustment_detail(db, existing)
     await db.rollback()  # 释放认证和范围读取的快照，获取Store共享锁→批次锁，再读取盘点事实。
-    stores = await validate_stores(db, data.impairment_store_ids, required=False)
+    store_ids = set(data.impairment_store_ids)
+    if actor_store_id is not None:
+        store_ids.add(actor_store_id)
+    stores_by_id = await load_stores_by_id(db, store_ids, lock=True)
+    if actor_store_id is not None:
+        actor_store = stores_by_id.get(actor_store_id)
+        if actor_store is None or not actor_store.is_active:
+            _reject_adjustment_access()
+    stores = validate_selected_stores(stores_by_id, data.impairment_store_ids)
     batches = await lock_inventory_count_batches(db, product_id)
+    if actor_scope is not None:
+        # 批次锁到手后读取最新授权，账号共享锁与撤权写锁互斥直至过账提交。
+        actor = (await db.execute(select(User.role, User.is_active, User.store_id, User.can_confirm_inventory_adjustment)
+                                  .where(User.id == actor_id).with_for_update(read=True))).one_or_none()
+        if actor is None or not actor.is_active or not _has_adjustment_grant(actor) or actor.store_id != actor_store_id:
+            _reject_adjustment_access()
     if existing := await _matching_document(db, duplicate, fingerprint):
         return await adjustment_detail(db, existing)
     now = business_now()
-    plan = await _plan_count(db, await _count(db, count_id), data, batches, stores, now.date())
+    plan = await _plan_count(db, await _count(db, count_id, actor_scope), data, batches, stores, now.date())
     if plan["preview_version"] != data.preview_version:
         reject("inventory_adjustment_preview_changed", "批次、成本或调整内容已变化，请重新预览。")
     return await _post(db, product_id=product_id, batches=batches, plan=plan, now=now, actor_id=actor_id,

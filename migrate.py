@@ -33,6 +33,7 @@ MIGRATIONS = (
     ("inventory_batches", "void_reason", "VARCHAR(1000) NULL"),
     ("users", "store_id", "INT NULL"),
     ("users", "is_active", "BOOLEAN NOT NULL DEFAULT TRUE"),
+    ("users", "can_confirm_inventory_adjustment", "BOOLEAN NOT NULL DEFAULT FALSE"),
     ("sales", "user_id", "INT NULL"),
     ("sales", "store_id", "INT NULL"),
     ("sales", "business_metadata", "JSON NULL"),
@@ -256,6 +257,7 @@ async def migrate() -> None:
                     username VARCHAR(64) UNIQUE NOT NULL,
                     password_hash VARCHAR(255) NOT NULL,
                     role VARCHAR(16) DEFAULT 'operator',
+                    can_confirm_inventory_adjustment BOOLEAN NOT NULL DEFAULT FALSE,
                     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
                 )
                 """

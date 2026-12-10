@@ -164,6 +164,8 @@
 
 ## 盘点调整结构准备
 
+运营授权使用 `users.can_confirm_inventory_adjustment`。正常启动时 `migrate.py` 检查并补列，既有及新增账号默认关闭。已准备盘点调整表的环境只需补齐此授权列，无需回填历史盘点和调整单。权限设置与生效规则见[认证模块](docs/modules/auth/overview.md)。
+
 盘点确认依赖 `inventory_adjustments` 和 `inventory_adjustment_lines`。按授权核对目标库、盘点和批次父表、索引及外键后准备结构，再同步新后端与两份首页。两表一旦有库存调整记录，运行版本必须继续读取相同流水，否则日结和批次余量会失配。生产回退应保留调整记录并使用能读取调整流水的版本。
 
 ```powershell

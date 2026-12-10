@@ -14,7 +14,7 @@
         saved:'盘点已保存；库存和跌价未调整。', loading:'正在读取…', failed:'操作失败：', empty:'没有符合条件的商品。',
         pending:'待核对', unknownStore:'待分配', allocations:'跌价归属', previous:'上一页', next:'下一页', total:'本页合计',
         page:'共{total}个商品 · 第{page}页', revision:'版本', savedAt:'保存时间（UTC）', actor:'操作人ID',
-        help:'差异 = 实盘数量 − 盘点时账面数。0 是有效实盘，空白表示未盘点。保存实盘后，管理员可确认当天的盘盈或盘亏并更新账面库存。盘点记录保留原账面数和差异。',
+        help:'差异为实盘数量减去盘点时账面数。0 是有效实盘，空白表示未盘点。有确认权限的账号可确认当天最新盘点的盘盈或盘亏，更新账面库存。盘点记录保留原账面数和差异。',
         restricted:'当前账号仅可查看/盘点今日共享库存；出库及店铺跌价分摊仅含绑定店铺。历史全量盘点由管理员处理。',
         costHelp:'金额均为人民币。库存成本、跌价、账面价值均按系统库存计算，实盘数量不参与。各入库批次独立计算后汇总；规则缺失/异常说明见批次提示。',
         invalid:'实盘数量须为0至2147483647的整数，备注不超过1000字。', noHistory:'暂无盘点记录。',
@@ -94,10 +94,11 @@
             if(button.dataset.iaEdit){openEditor(Number(button.dataset.iaEdit));return;}
             const adjustmentProduct = button.dataset.iaAdjust || button.dataset.iaAdjustmentHistory;
             if(adjustmentProduct){
-                const row=state.data.items.find(item=>item.product_id===Number(adjustmentProduct));
-                if(row && isAdmin()){
-                    if(button.dataset.iaAdjust)window.InventoryAdjustments?.openCount(row,request,load);
-                    else window.InventoryAdjustments?.openHistory(row,request,load);
+                const row=state.data?.items.find(item=>item.product_id===Number(adjustmentProduct));
+                if(row){
+                    const canReverse=hasGlobalScope();
+                    if(button.dataset.iaAdjust && canAdjustRow(row))window.InventoryAdjustments?.openCount(row,request,load,canReverse);
+                    if(button.dataset.iaAdjustmentHistory && canViewAdjustments())window.InventoryAdjustments?.openHistory(row,request,load,canReverse);
                 }
                 return;
             }
@@ -125,14 +126,20 @@
         if (state.data.can_adjust === undefined) return 'counted';
         return row.count.difference ? 'pendingAdjustment' : 'noDifference';
     }
+    const hasGlobalScope=()=>state.data?.scope==='global';
+    const canViewAdjustments=()=>state.data?.can_view_adjustments ?? (hasGlobalScope() && state.data?.can_adjust!==undefined);
+    function canAdjustRow(row, status=countStatus(row)) {
+        return state.data.can_adjust && status==='pendingAdjustment' && row.system_quantity!=null
+            && (hasGlobalScope() || row.count.created_by===CURRENT_USER_ID);
+    }
     function render() {
         const rows=state.data.items;
         node('body').innerHTML=rows.length?rows.map(row=>{
             const count=row.count||{};
             const status=countStatus(row);
-            const confirm=state.data.can_adjust && status==='pendingAdjustment' && row.system_quantity!=null
+            const confirm=canAdjustRow(row,status)
                 ? `<button type="button" class="btn btn-secondary" data-ia-adjust="${row.product_id}">${h(t('confirmAdjustment'))}</button>` : '';
-            const history=isAdmin() && state.data.can_adjust!==undefined
+            const history=canViewAdjustments()
                 ? `<button type="button" class="btn btn-secondary" data-ia-adjustment-history="${row.product_id}">${h(t('adjustmentHistory'))}</button>` : '';
             const batches=row.batches.map(batch=>`<tr><td>${h(batch.batch_no)}</td><td>${h(batch.arrived_at)}</td><td>${h(n(batch.age_days))}</td><td>${h(n(batch.quantity))}</td><td>${h(money(batch.unit_cost))}</td><td title="${h(batch.note)}">${h(money(batch.impairment_amount))}</td><td>${h(batch.store_names.join(' / ')||t('unknownStore'))}${batch.store_allocations.map(owner=>`<div>${h(owner.store_name)}: ${h(money(owner.impairment_amount))}</div>`).join('')}</td></tr>`).join('');
             const warnings=(row.warnings||[]).map(code=>t(code)!==code?t(code):window.InventoryWorkspace.text(code)).join('；');

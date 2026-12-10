@@ -1,4 +1,5 @@
 """真实库存路由与独立 SQLite，验证盘点对照、过账及反向流水。"""
+import asyncio
 from datetime import date, datetime
 from decimal import Decimal
 from types import SimpleNamespace
@@ -6,15 +7,19 @@ import unittest
 from unittest.mock import patch
 
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
+from sqlalchemy.dialects import mysql
+from sqlalchemy.orm import Session
 
 from models import (AccountingPeriod, BatchChangeLog, BatchImpairmentStore, InventoryAdjustment,
-                    InventoryAdjustmentLine, InventoryBatch, InventoryStockCount, Product, Sale, SettlementEntry, Store)
+                    InventoryAdjustmentLine, InventoryBatch, InventoryStockCount, Product, Sale, SettlementEntry, Store,
+                    User)
 from routers.reports import _load_inventory_impairment_report_rows
 from routers.sales import router as sales_router
 from services.accounting_periods import _snapshot_rows
 from services.fifo import fifo_sell
 from services.inventory_adjustment_ledger import hold_sales_before_adjustment
+from services.inventory_adjustments import lock_inventory_count_batches
 from tests import test_inventory_workspace as workspace
 from tests.test_sales_name_import import source_file
 
@@ -62,6 +67,169 @@ class InventoryAdjustmentTests(unittest.IsolatedAsyncioTestCase):
         request = {**(payload or {}), "preview_version": plan["preview_version"], "documents_checked": True,
                    "reason": "测试盘点差异"}
         return plan, f"{path}/adjustments", request
+
+    def granted_operator(self, user_id=7, store_id=7):
+        user = self.session.get(User, user_id)
+        user.store_id = store_id
+        user.can_confirm_inventory_adjustment = True
+        self.session.commit()
+        return SimpleNamespace(id=user.id, username=user.username, role=user.role, store_id=store_id,
+                               can_confirm_inventory_adjustment=True)
+
+    async def test_operator_can_post_and_read_only_their_own_adjustment(self):
+        admin = SimpleNamespace(id=8, username="U8", role="admin", store_id=None)
+        operator = self.granted_operator()
+        self.actor = admin
+        _, path, payload = await self.prepare(await self.count(69, key="other-adjustment-count"))
+        other = await self.post_ok(path, payload)
+
+        self.actor = operator
+        self.now = self.now.replace(minute=1)
+        assessment = await self.get_ok("/inventory/assessment", product_id=1)
+        self.assertTrue(assessment["can_adjust"])
+        self.assertTrue(assessment["can_view_adjustments"])
+        self.assertEqual(assessment["scope"], "shared_current")
+        gain = {"unit_cost": "4.2500", "cost_reference": "盘盈凭证", "impairment_store_ids": [8]}
+        _, path, payload = await self.prepare(await self.count(72, key="my-adjustment-count"), gain)
+        document = await self.post_ok(path, payload)
+        self.assertEqual((document["actor_id"], document["before_quantity"], document["after_quantity"]), (7, 69, 72))
+        self.assertEqual(document["lines"][0]["store_names"], ["Store8"])
+        self.assertEqual((await self.post_ok(path, payload))["id"], document["id"])
+        self.assertEqual((await self.assessment())["system_quantity"], 72)
+
+        history = "/inventory/stock-adjustments"
+        own_path = f"{history}/{document['id']}"
+        results = await self.get_ok(history, product_id=1, page_size=1, page=2, actor_id=8)
+        self.assertEqual((results["total"], results["page"], [item["id"] for item in results["items"]]),
+                         (1, 1, [document["id"]]))
+        self.assertEqual(await self.get_ok(own_path), document)
+        self.assertEqual((await self.client.get(f"{history}/{other['id']}")).status_code, 404)
+        for suffix in ("reverse-preview", "reverse"):
+            response = await self.client.post(f"{own_path}/{suffix}", json={"preview_version": "0" * 64, "reason": "冲销"})
+            self.assertEqual(response.status_code, 403, response.text)
+
+        self.actor = admin
+        plan = await self.post_ok(f"{own_path}/reverse-preview")
+        reversal = await self.post_ok(f"{own_path}/reverse", {"preview_version": plan["preview_version"], "reason": "管理员冲销"})
+        self.assertEqual((await self.get_ok(history, product_id=1))["total"], 3)
+        self.actor = operator
+        self.assertEqual((await self.get_ok(own_path))["reversal_id"], reversal["id"])
+        self.assertEqual((await self.get_ok(history, product_id=1))["total"], 1)
+        self.assertEqual((await self.client.get(f"{history}/{reversal['id']}")).status_code, 404)
+
+    async def test_granted_operator_must_confirm_their_latest_count_today(self):
+        operator = self.granted_operator()
+        self.actor = operator
+        first = await self.count(69, key="first-revision-count")
+        _, first_path, first_payload = await self.prepare(first)
+        self.actor = self.granted_operator(8)
+        other = await self.count(68, key="other-revision-count")
+        _, other_path, other_payload = await self.prepare(other)
+        self.actor = operator
+
+        for count, path, payload, status, code in (
+            (first, first_path, first_payload, 409, "inventory_adjustment_count_changed"),
+            (other, other_path, other_payload, 403, "inventory_adjustment_count_restricted"),
+        ):
+            with self.subTest(code=code):
+                preview = await self.client.post(f"/inventory/stock-counts/{count['id']}/adjustment-preview", json={})
+                response = await self.client.post(path, json=payload)
+                for result in (preview, response):
+                    self.assertEqual(result.status_code, status, result.text)
+                    self.assertEqual(result.json()["detail"]["code"], code)
+
+        latest = await self.count(67, key="prior-day-count-test")
+        _, path, payload = await self.prepare(latest)
+        self.now = datetime(2026, 10, 1, 0, 1)
+        for response in (await self.client.post(f"/inventory/stock-counts/{latest['id']}/adjustment-preview", json={}),
+                         await self.client.post(path, json=payload)):
+            self.assertEqual(response.status_code, 409, response.text)
+            self.assertEqual(response.json()["detail"]["code"], "inventory_adjustment_count_date")
+        self.assertEqual(self.session.scalar(select(func.count()).select_from(InventoryAdjustment)), 0)
+        self.assertEqual(self.session.get(InventoryBatch, 1).remaining_quantity, 70)
+
+    async def test_operator_permission_changes_while_waiting_for_batches_prevent_posting(self):
+        self.actor = self.granted_operator()
+        _, path, payload = await self.prepare(await self.count(69))
+        for field, value in [("can_confirm_inventory_adjustment", False), ("is_active", False),
+                             ("role", "viewer"), ("store_id", 8)]:
+            with self.subTest(field=field):
+                waiting, resume = asyncio.Event(), asyncio.Event()
+
+                async def wait_for_batches(db, product_id):
+                    waiting.set()
+                    await resume.wait()
+                    return await lock_inventory_count_batches(db, product_id)
+
+                with patch("services.inventory_adjustments.lock_inventory_count_batches", side_effect=wait_for_batches):
+                    confirmation = asyncio.create_task(self.client.post(path, json=payload))
+                    try:
+                        await asyncio.wait_for(waiting.wait(), timeout=5)
+                        with Session(self.engine) as admin_db:
+                            user = admin_db.get(User, self.actor.id)
+                            previous = getattr(user, field)
+                            setattr(user, field, value)
+                            admin_db.commit()
+                    finally:
+                        resume.set()
+                        response = await asyncio.wait_for(confirmation, timeout=5)
+
+                self.assertEqual(response.status_code, 403, response.text)
+                self.assertEqual(response.json()["detail"]["code"], "inventory_adjustment_restricted")
+                self.assertEqual(self.session.get(InventoryBatch, 1).remaining_quantity, 70)
+                self.assertEqual(self.session.scalar(select(func.count()).select_from(InventoryAdjustment)), 0)
+                self.assertEqual(self.session.scalar(select(func.count()).select_from(InventoryAdjustmentLine)), 0)
+                setattr(self.session.get(User, self.actor.id), field, previous)
+                self.session.commit()
+
+    async def test_adjustment_confirmation_reads_current_operator_under_a_shared_lock(self):
+        self.actor = self.granted_operator()
+        _, path, payload = await self.prepare(await self.count(69))
+        dialect = mysql.dialect()
+        locks = []
+
+        def record_lock(execution):
+            if not execution.is_select:
+                return
+            sql = str(execution.statement.compile(dialect=dialect))
+            if sql.endswith(("LOCK IN SHARE MODE", "FOR UPDATE")):
+                locks.append(sql)
+
+        event.listen(self.session, "do_orm_execute", record_lock)
+        try:
+            await self.post_ok(path, payload)
+        finally:
+            event.remove(self.session, "do_orm_execute", record_lock)
+
+        self.assertGreaterEqual(len(locks), 3)
+        self.assertRegex(locks[0], r"(?s)FROM stores\b.*LOCK IN SHARE MODE$")
+        self.assertRegex(locks[1], r"(?s)FROM inventory_batches\b.*FOR UPDATE$")
+        self.assertRegex(locks[2], r"(?s)FROM users\b.*LOCK IN SHARE MODE$")
+        self.assertIn("users.can_confirm_inventory_adjustment", locks[2])
+
+    async def test_operator_adjustment_access_requires_permission_and_active_store(self):
+        actor = self.granted_operator()
+        self.actor = actor
+        count = await self.count(69)
+        _, path, payload = await self.prepare(count)
+        self.session.add(Store(id=9, platform_store_id="9", name="已停用", country_or_region="CN",
+                               settlement_currency="CNY", is_active=False))
+        self.session.commit()
+
+        for role, store_id, granted in [("operator", 7, False), ("operator", None, True),
+                                        ("operator", 9, True), ("viewer", 7, True)]:
+            with self.subTest(role=role, store_id=store_id, granted=granted):
+                actor.role, actor.store_id, actor.can_confirm_inventory_adjustment = role, store_id, granted
+                if store_id is not None:
+                    assessment = await self.get_ok("/inventory/assessment", product_id=1)
+                    self.assertFalse(assessment["can_adjust"])
+                    self.assertFalse(assessment["can_view_adjustments"])
+                for response in (await self.client.post(f"/inventory/stock-counts/{count['id']}/adjustment-preview", json={}),
+                                 await self.client.post(path, json=payload),
+                                 await self.client.get("/inventory/stock-adjustments", params={"product_id": 1}),
+                                 await self.client.get("/inventory/stock-adjustments/1")):
+                    self.assertEqual(response.status_code, 403, response.text)
+        self.assertEqual(self.session.scalar(select(func.count()).select_from(InventoryAdjustment)), 0)
 
     async def test_loss_posts_once_reconciles_stock_and_reverses_with_original_provision(self):
         batch = self.session.get(InventoryBatch, 1)

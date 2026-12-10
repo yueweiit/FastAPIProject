@@ -15,8 +15,9 @@ from schemas import InventoryAdjustmentConfirm, InventoryAdjustmentPlan, Invento
 from sqlalchemy.exc import IntegrityError
 from services.inventory_assessment import assessment_rows, quantity_basis, latest_counts, count_value
 from services.inventory_adjustment_ledger import business_now, count_adjustment_statuses, lock_inventory_count_batches
-from services.inventory_adjustments import (adjustment_detail, adjustment_page, confirm_count_adjustment,
-    preview_adjustment_reversal, preview_count_adjustment, reverse_adjustment)
+from services.inventory_adjustments import (adjustment_detail, adjustment_page, can_access_inventory_adjustments,
+    confirm_count_adjustment, inventory_adjustment_actor_scope, preview_adjustment_reversal, preview_count_adjustment,
+    reverse_adjustment)
 from routers.products import _product_summary_from_row, _product_summary_stmt, list_products
 from routers.sales import _sale_store_scope
 from services.inventory_activity import activity_rows, build_activity, business_today, load_activity_sources, month_bounds
@@ -49,8 +50,9 @@ async def assessment(as_of: date | None = Query(None), keyword: str | None = Que
     products, total, page = await product_page(db, keyword, page, page_size, product_id)
     rows = await assessment_rows(db, products, as_of, sale_scope=_sale_store_scope(user),
                                  store_id=user.store_id, full_scope=user.role == "admin")
+    can_view_adjustments = await can_access_inventory_adjustments(db, user)
     return {"items": rows, "total": total, "page": page, "page_size": page_size, "as_of": as_of,
-            "can_adjust": user.role == "admin" and as_of == business_today(),
+            "can_adjust": can_view_adjustments and as_of == business_today(), "can_view_adjustments": can_view_adjustments,
             "scope": "global" if user.role == "admin" else "shared_current", "can_write": user.role in ("admin", "operator")}
 
 
@@ -120,26 +122,29 @@ def same_count_request(existing, data, actor_id):
 
 @router.post("/stock-counts/{count_id}/adjustment-preview")
 async def stock_adjustment_preview(count_id: int, data: InventoryAdjustmentPlan, db: AsyncSession = Depends(get_db),
-                                   user: User = Depends(RequireAdmin)):
-    return await preview_count_adjustment(db, count_id, data)
+                                   user: User = Depends(RequireOperator)):
+    return await preview_count_adjustment(db, count_id, data, user)
 
 
 @router.post("/stock-counts/{count_id}/adjustments")
 async def confirm_stock_adjustment(count_id: int, data: InventoryAdjustmentConfirm, db: AsyncSession = Depends(get_db),
-                                   user: User = Depends(RequireAdmin)):
+                                   user: User = Depends(RequireOperator)):
     return await confirm_count_adjustment(db, count_id, data, user)
 
 
 @router.get("/stock-adjustments")
 async def stock_adjustments(product_id: int = Query(..., gt=0), page: int = Query(1, ge=1),
                             page_size: int = Query(20, ge=1, le=100), db: AsyncSession = Depends(get_db),
-                            user: User = Depends(RequireAdmin)):
-    return await adjustment_page(db, product_id, page, page_size)
+                            user: User = Depends(RequireOperator)):
+    actor_scope = await inventory_adjustment_actor_scope(db, user)
+    return await adjustment_page(db, product_id, page, page_size, actor_scope=actor_scope)
 
 
 @router.get("/stock-adjustments/{adjustment_id}")
-async def stock_adjustment_detail(adjustment_id: int, db: AsyncSession = Depends(get_db), user: User = Depends(RequireAdmin)):
-    return await adjustment_detail(db, adjustment_id)
+async def stock_adjustment_detail(adjustment_id: int, db: AsyncSession = Depends(get_db),
+                                  user: User = Depends(RequireOperator)):
+    actor_scope = await inventory_adjustment_actor_scope(db, user)
+    return await adjustment_detail(db, adjustment_id, actor_scope=actor_scope)
 
 
 @router.post("/stock-adjustments/{adjustment_id}/reverse-preview")

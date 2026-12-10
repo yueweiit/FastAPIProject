@@ -485,6 +485,9 @@ async function main() {
         const manualSettlementCalls=[];let manualStatus=200;
         let countGate=null,countStatus=200,countNetworkError=false,countRecords=[],countCalls=[];
         let adjustmentsEnabled=false,stockOverrides=new Map(),stockAdjustments=[],stockAdjustmentCalls=[],stockAdjustmentGate=null;
+        let operatorCanAdjust=false, grantFailure=false, grantGate=null, usersReadGate=null;
+        const grantRequests=[];
+        const actorId=()=>adjustmentsEnabled&&role==='operator'?11:10;
         const assignmentStores = [{id: 7, name: '店铺A', is_active: true}, {id: 8, name: '<店铺B>', is_active: true}];
         const batchFixture = {id: 1, product_id: 1, batch_no: 'IN-TEST-1', user_id: 10, quantity: 100, remaining_quantity: 70,
             purchase_price: '10.0000', total_amount: '1000.0000', unit_cost: '10.0000', shipping_cost: '0.0000', last_mile_cost: '0.0000',
@@ -500,7 +503,33 @@ async function main() {
             if(url.pathname==='/sales/import-stream')return route.continue();
             if (url.pathname === '/sales-fields.json' && fieldHelpStatus !== 200) return route.fulfill({status:fieldHelpStatus,body:'unavailable'});
             if (url.pathname === '/auth/config') return fulfill({local_enabled: true, sso_available: false});
-            if (url.pathname === '/auth/me') return fulfill({id: 10, username: '库存测试', role, store_id: role === 'admin' ? null : 7, csrf_token: 'test-only'});
+            if (url.pathname === '/auth/me') return fulfill({id: actorId(), username: '库存测试', role, store_id: role === 'admin' ? null : 7, csrf_token: 'test-only'});
+            if (url.pathname === '/auth/users') {
+                const users = [
+                    {id:10,username:'库存测试',role:'admin',is_active:true},
+                    {id:11,username:'运营测试',role:'operator',is_active:true,store_id:7,can_confirm_inventory_adjustment:operatorCanAdjust},
+                    {id:12,username:'查看测试',role:'viewer',is_active:true,store_id:7},
+                ];
+                if (usersReadGate) {
+                    const held = usersReadGate;
+                    usersReadGate = null;
+                    held.started.resolve();
+                    await held.release.promise;
+                }
+                return fulfill(users);
+            }
+            if (url.pathname === '/auth/users/11/inventory-adjustment-permission') {
+                const payload = route.request().postDataJSON();
+                grantRequests.push([route.request().method(),payload]);
+                if (grantGate) {
+                    const held = grantGate;
+                    grantGate = null;
+                    await held.promise;
+                }
+                if (grantFailure) return route.fulfill({status:400,contentType:'application/json',body:JSON.stringify({detail:'测试拒绝授权'})});
+                operatorCanAdjust = payload.can_confirm_inventory_adjustment;
+                return fulfill({ok:true,can_confirm_inventory_adjustment:operatorCanAdjust});
+            }
             if (url.pathname === '/products') {
                 const keyword = url.searchParams.get('keyword') || '';
                 if (!keyword) return fulfill({items: products, total: 4, page: 1, page_size: 20});
@@ -530,7 +559,8 @@ async function main() {
                 batches:[{batch_no:'<BATCH>',arrived_at:'2026-09-01',age_days:29,quantity:p.id===4?null:p.stock_quantity,unit_cost:10,
                     impairment_amount:p.id===4?null:10,store_names:['<店铺A>'],store_allocations:[{store_name:'<店铺A>',impairment_amount:p.id===4?null:10}],note:'<script>unsafe</script>'}]
             })),total:4,page:1,page_size:20,can_write:role!=='viewer',scope:role==='admin'?'global':'shared_current',
-                can_adjust:adjustmentsEnabled?role==='admin':undefined});
+                can_adjust:adjustmentsEnabled?(role==='admin'||operatorCanAdjust):undefined,
+                can_view_adjustments:adjustmentsEnabled?(role==='admin'||operatorCanAdjust):undefined});
             const adjustmentPath=url.pathname.match(/^\/inventory\/stock-counts\/(\d+)\/(adjustment-preview|adjustments)$/);
             if(adjustmentPath){
                 const [,countId,action]=adjustmentPath;
@@ -582,7 +612,7 @@ async function main() {
                     const status=countStatus;
                     if(countGate){const held=countGate;countGate=null;await held.promise;}
                     if(status!==200)return route.fulfill({status,contentType:'application/json',body:JSON.stringify({detail:{code:'inventory_count_conflict'}})});
-                    const result={...payload,id:countRecords.length+1,revision:countRecords.length+1,created_at:'2026-10-29T10:00:00',created_by:10,
+                    const result={...payload,id:countRecords.length+1,revision:countRecords.length+1,created_at:'2026-10-29T10:00:00',created_by:actorId(),
                         system_quantity:products.find(p=>p.id===payload.product_id).stock_quantity};result.difference=result.actual_quantity-result.system_quantity;
                     countRecords.push(result);return fulfill(result);
                 }
@@ -1875,10 +1905,58 @@ async function main() {
         // 实盘留痕，管理员二次确认库存调整；覆盖两份入口、盘亏、盘盈、记录及冲销。
         adjustmentsEnabled=true;role='admin';
         for(const suffix of ['/', '/copy']){
+            role='admin';operatorCanAdjust=false;
             stockOverrides=new Map([[1,551]]);stockAdjustments=[];stockAdjustmentCalls=[];
             countRecords=[{id:51,product_id:1,system_quantity:551,actual_quantity:449,difference:-102},
                           {id:52,product_id:3,system_quantity:80,actual_quantity:82,difference:2}];
             await page.goto(address+suffix);await page.waitForFunction(()=>CURRENT_USER_ID===10);
+            await page.locator('[data-main-tab="users"]').click();
+            const permission=page.getByRole('checkbox',{name:'确认盘点调整 · 运营测试',exact:true});
+            await permission.waitFor();
+            check(await page.locator('#users-tbody input[type="checkbox"]').count(),1);
+            check(await permission.isChecked(),false);
+            grantFailure=true;
+            await permission.click();
+            await page.locator('#msg .msg-err').getByText('测试拒绝授权',{exact:true}).waitFor();
+            check(await permission.isChecked(),false);
+            grantFailure=false;
+            const isPermissionSave = request => new URL(request.url()).pathname==='/auth/users/11/inventory-adjustment-permission';
+            const refreshUsers = page.locator('#sec-users').getByRole('button',{name:'刷新',exact:true});
+            for(const enabled of [true,false]){
+                const saveGate = wait();
+                grantGate = saveGate;
+                const sent = page.waitForRequest(isPermissionSave);
+                const saved = page.waitForResponse(isPermissionSave);
+                await permission.setChecked(enabled);
+                await sent;
+                let staleRefresh, staleRead;
+                if (enabled) {
+                    const oldControl = await permission.elementHandle();
+                    await refreshUsers.click();
+                    await page.waitForFunction(control=>!control.isConnected,oldControl);
+                    await oldControl.dispose();
+                    check(await permission.isDisabled(),true);
+                    check(await permission.isChecked(),true);
+                } else {
+                    staleRead = {started:wait(),release:wait()};
+                    usersReadGate = staleRead;
+                    staleRefresh = page.evaluate(()=>loadUsers());
+                    await staleRead.started.promise;
+                }
+                const savingControl = await permission.elementHandle();
+                saveGate.resolve();
+                check((await saved).ok(),true);
+                await page.waitForFunction(control=>!control.isConnected,savingControl);
+                await savingControl.dispose();
+                if (staleRefresh) {
+                    staleRead.release.resolve();
+                    await staleRefresh;
+                }
+                check(await permission.isChecked(),enabled);
+                check(await permission.isEnabled(),true);
+                check(operatorCanAdjust,enabled);
+                check(grantRequests.at(-1),['PUT',{can_confirm_inventory_adjustment:enabled}]);
+            }
             await page.locator('[data-inventory-nav]').click();await page.locator('[data-iw-action="assessment"]').click();
             await page.locator('[data-ia-adjust="1"]').click();
             await page.locator('#iad-preview-body strong').getByText('449',{exact:true}).waitFor();
@@ -1916,6 +1994,35 @@ async function main() {
             await page.locator('#iad-confirm').click();
             await page.locator('#iad-body').getByText('PD-3 · 盘盈',{exact:true}).waitFor();
             check(stockAdjustmentCalls.at(-1).impairment_store_ids,[8]);
+            await page.locator('[data-iad-action="close"]').click();
+
+            role='operator';stockOverrides.clear();stockAdjustments=[];stockAdjustmentCalls=[];
+            countRecords=[{id:51,product_id:1,system_quantity:products[0].stock_quantity,actual_quantity:449,
+                           difference:449-products[0].stock_quantity,created_by:12},
+                          {id:52,product_id:3,system_quantity:80,actual_quantity:82,difference:2,created_by:11}];
+            await page.goto(address+suffix);await page.waitForFunction(()=>CURRENT_USER_ID===11);
+            await page.locator('[data-inventory-nav]').click();await page.locator('[data-iw-action="assessment"]').click();
+            await page.locator('[data-ia-edit="1"]').waitFor();
+            check(await page.locator('[data-ia-adjust], [data-ia-adjustment-history]').count(),0);
+            operatorCanAdjust=true;
+            await page.locator('[data-ia-action="refresh"]').click();
+            await page.locator('[data-ia-adjust="3"]').waitFor();
+            check(await page.locator('[data-ia-adjust="1"]').count(),0);
+            await page.locator('[data-ia-edit="1"]').click();
+            await page.locator('#ia-actual').fill('449');await page.locator('#ia-save').click();
+            await page.locator('#ia-edit').waitFor({state:'hidden'});
+            await page.locator('[data-ia-adjust="1"]').click();
+            await page.locator('#iad-preview-body strong').getByText('449',{exact:true}).waitFor();
+            await page.locator('#iad-reason').fill('运营盘亏');await page.locator('#iad-docs').check();
+            await page.locator('#iad-confirm').click();
+            await page.locator('#iad-body').getByText('PD-1 · 盘亏',{exact:true}).waitFor();
+            check(await page.locator('[data-iad-action="reverse"]').count(),0);
+            check(stockAdjustmentCalls.length,1);
+            await page.locator('[data-iad-action="close"]').click();
+            await page.locator('[data-ia-adjustment-history="1"]').click();
+            await page.locator('[data-iad-action="view"][data-iad-id="1"]').click();
+            await page.locator('#iad-body').getByText('PD-1 · 盘亏',{exact:true}).waitFor();
+            check(await page.locator('[data-iad-action="reverse"]').count(),0);
             await page.locator('[data-iad-action="close"]').click();
         }
         adjustmentsEnabled=false;stockOverrides.clear();stockAdjustments=[];countRecords=[];

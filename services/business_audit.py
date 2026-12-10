@@ -22,7 +22,7 @@ TABLE_NAME='business_operation_logs'
 CTX='business_audit_context'; PENDING='business_audit_pending'; CHECKPOINTS='business_audit_checkpoints'
 FIELDS={
     Product:('sku','name','specification','image','product_type','safe_stock_quantity'),
-    User:('username','role','is_active','store_id'),
+    User:('username','role','is_active','store_id','can_confirm_inventory_adjustment'),
     Store:('platform','platform_store_id','name','country_or_region','settlement_currency','timezone','legal_entity','is_active'),
     ProductLine:('code','name','is_active'),
     StoreProduct:('store_id','product_id','product_line_id','platform_product_id','platform_sku_id','store_sku','effective_from','effective_to','is_active'),
@@ -202,7 +202,8 @@ def policy(path,methods):
         return 'products',(Product,),'import_create' if path=='/products/import' else None
     if path.startswith('/auth/users') or path=='/auth/me/password':
         action={'/password':'change_password' if path=='/auth/me/password' else 'reset_password',
-            '/status':'change_status','/role':'change_role','/store':'bind_store'}
+            '/status':'change_status','/role':'change_role','/store':'bind_store',
+            '/inventory-adjustment-permission':'set_stock_adjustment_permission'}
         return 'accounts',(User,),next((value for suffix,value in action.items() if path.endswith(suffix)),None)
     if path.startswith('/finance-masters'): return 'masters',(Store,ProductLine,StoreProduct,PlatformSkuMapping,PlatformSkuComponent),None
     if path=='/batches' and 'POST' in methods: return 'batches',(InventoryBatch,),None

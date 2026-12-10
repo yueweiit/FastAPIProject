@@ -37,9 +37,9 @@
         root()?.replaceChildren();
     }
 
-    function start(row, request, onChanged, title) {
+    function start(row, request, onChanged, title, canReverse) {
         reset();
-        state = {row, request, onChanged, page: 1, busy: false, plan: null, inputs: null, manual: false};
+        state = {row, request, onChanged, canReverse, page: 1, busy: false, plan: null, inputs: null, manual: false};
         root().innerHTML = `<dialog class="product-import-dialog inventory-detail allocation-dialog" id="iad-dialog" aria-labelledby="iad-title">
             <div class="inventory-heading allocation-heading"><div><h3 id="iad-title">${h(t(title))}</h3><p>${h(row.sku)} · ${h(row.name)}</p></div>${button('close','close')}</div>
             <div id="iad-body"></div><p id="iad-status" class="inventory-status" role="status" aria-live="polite"></p></dialog>`;
@@ -106,8 +106,8 @@
             <button type="button" class="btn btn-primary" id="iad-confirm" data-iad-action="post" disabled>${h(t(reversal ? 'reverse' : 'confirm'))}</button></div></div>`;
     }
 
-    async function openCount(row, request, onChanged) {
-        start(row, request, onChanged, 'confirm');
+    async function openCount(row, request, onChanged, canReverse) {
+        start(row, request, onChanged, 'confirm', canReverse);
         const gain = row.count.difference > 0;
         node('body').innerHTML = `<p>${h(t(gain ? 'gain' : 'loss'))} · ${h(t('before'))} ${h(number(row.count.system_quantity))} · ${h(t('count'))} ${h(number(row.count.actual_quantity))}</p>
             <div id="iad-inputs">${gain ? `<label class="form-group">${h(t('unitCost'))}<input id="iad-cost" type="number" min="0" step="0.0001" required></label>
@@ -169,19 +169,21 @@
     }
 
     function renderDocument(document) {
+        const reference = id => state.canReverse ? button('view', `PD-${id}`, `data-iad-id="${Number(id)}"`) : h(`PD-${id}`);
         node('title').textContent = t('detail');
         node('body').innerHTML = `<p><strong>${h(document.number)} · ${h(t(document.kind))}</strong>
             · ${h(t(document.reversal_id ? 'reversed' : 'posted'))} · ${h(document.occurred_at.replace('T', ' '))} · ${h(document.actor_name)}</p>
-            ${document.reversal_of_id ? `<p>${h(t('original'))} ${button('view', `PD-${document.reversal_of_id}`, `data-iad-id="${Number(document.reversal_of_id)}"`)}</p>` : ''}
-            ${document.reversal_id ? `<p>${h(t('reversalNumber'))} ${button('view', `PD-${document.reversal_id}`, `data-iad-id="${Number(document.reversal_id)}"`)}</p>` : ''}
+            ${document.reversal_of_id ? `<p>${h(t('original'))} ${reference(document.reversal_of_id)}</p>` : ''}
+            ${document.reversal_id ? `<p>${h(t('reversalNumber'))} ${reference(document.reversal_id)}</p>` : ''}
             <p>${h(t(document.reversal_of_id ? 'reversalReason' : 'reason'))} · ${h(document.reason)}</p>
             ${document.cost_reference ? `<p>${h(t('costReference'))} · ${h(document.cost_reference)}</p>` : ''}
             ${planTable(document, true)}<div class="allocation-actions"><div>${button('back','back')}
-            ${document.reversal_id || document.reversal_of_id ? '' : button('reverse','reverseAction', `data-iad-id="${Number(document.id)}"`)}</div></div>`;
+            ${state.canReverse && !document.reversal_id && !document.reversal_of_id
+                ? button('reverse','reverseAction', `data-iad-id="${Number(document.id)}"`) : ''}</div></div>`;
     }
 
-    async function openHistory(row, request, onChanged) {
-        start(row, request, onChanged, 'history');
+    async function openHistory(row, request, onChanged, canReverse) {
+        start(row, request, onChanged, 'history', canReverse);
         await loadHistory();
     }
 
@@ -219,7 +221,7 @@
                 renderDocument(detail);
                 node('status').textContent = '';
             });
-        } else if (action === 'reverse') {
+        } else if (action === 'reverse' && state.canReverse) {
             await run('loading', async current => {
                 const plan = await current.request(`/inventory/stock-adjustments/${id}/reverse-preview`, {method: 'POST'});
                 if (!plan || state !== current) return;

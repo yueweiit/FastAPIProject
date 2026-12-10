@@ -31,6 +31,7 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(255))
     role: Mapped[str] = mapped_column(String(16), default="operator")  # admin / operator / viewer
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
+    can_confirm_inventory_adjustment: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     store_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("stores.id"), index=True, nullable=True
     )

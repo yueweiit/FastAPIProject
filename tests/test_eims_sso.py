@@ -693,6 +693,40 @@ class AuthFlowTests(SsoFixture):
         response=await self.browser.put('/auth/users/1/status',json={'is_active':False},headers={'X-CSRF-Token':me['csrf_token']})
         self.assertEqual(response.status_code,400)
 
+    async def test_stock_adjustment_permission_is_default_off_and_managed_by_admin(self):
+        setting = 'can_confirm_inventory_adjustment'
+        path = '/auth/users/2/inventory-adjustment-permission'
+        await self.local_login('fixture-operator')
+        csrf = {'X-CSRF-Token': (await self.browser.get('/auth/me')).json()['csrf_token']}
+        response = await self.browser.put(path, json={setting: True}, headers=csrf)
+        self.assertEqual(response.status_code, 403, response.text)
+
+        await self.local_login()
+        csrf = {'X-CSRF-Token': (await self.browser.get('/auth/me')).json()['csrf_token']}
+        users = (await self.browser.get('/auth/users')).json()
+        self.assertFalse(next(user for user in users if user['id'] == 2)[setting])
+        new_user = await self.browser.post('/auth/users',
+            json={'username': 'new-operator', 'password': 'fixture-password', 'role': 'operator'}, headers=csrf)
+        self.assertEqual(new_user.status_code, 200, new_user.text)
+        self.assertFalse(new_user.json()[setting])
+        self.assertEqual((await self.browser.put(path, json={setting: True})).status_code, 403)
+        self.assertEqual((await self.browser.put(path, json={setting: 'true'}, headers=csrf)).status_code, 422)
+        for enabled in (True, False, True):
+            response = await self.browser.put(path, json={setting: enabled}, headers=csrf)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertIs(response.json()[setting], enabled)
+
+        for role, expected_grant in [('operator', True), ('viewer', False), ('operator', False)]:
+            response = await self.browser.put('/auth/users/2/role', json={'role': role}, headers=csrf)
+            self.assertEqual(response.status_code, 200, response.text)
+            users = (await self.browser.get('/auth/users')).json()
+            self.assertIs(next(user for user in users if user['id'] == 2)[setting], expected_grant)
+            if role == 'viewer':
+                response = await self.browser.put(path, json={setting: True}, headers=csrf)
+                self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual((await self.browser.put('/auth/users/1/inventory-adjustment-permission',
+            json={setting: True}, headers=csrf)).status_code, 400)
+
     async def test_local_role_is_read_again_for_each_request(self):
         await self.sso_login()
         with Session(self.engine) as db:

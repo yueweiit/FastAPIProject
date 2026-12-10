@@ -25,6 +25,7 @@ async function verify(file) {
     }
     vm.runInContext(`const API=''; let AUTH_CSRF='fixture-csrf'; let AUTH_CONFIG={local_enabled:true,sso_available:true};
         let CURRENT_ROLE='',CURRENT_USER='',CURRENT_USER_ID=0;
+        let usersListRequestId=0; const pendingInventoryAdjustmentPermissions=new Map();
         let inventoryImpairmentRequestId=0,productLineProfitRequestId=0;
         let productPage=1,productPageSize=20,productKeyword='',currentProductList=[],productTotal=0;
         let productRequestId=0,productSessionId=0,productCompleteness='all',productSearchControl=null;
@@ -87,6 +88,10 @@ async function verify(file) {
         'showMsg','loadProducts','loadCurrentUser','initializeAuth','doLogin']) include(name);
     const renderNotice=context.showMsg;
     context.showMsg=(message,ok)=>{renderNotice(message,ok);context.notice=message;context.noticeOk=ok;};
+    vm.runInContext('pendingInventoryAdjustmentPermissions.set(11, {enabled:true})',context);
+    context.handleSessionExpired();
+    assert.equal(vm.runInContext('pendingInventoryAdjustmentPermissions.size',context),0);
+    assert.equal(vm.runInContext('usersListRequestId',context),1);
     function resetLogin() {
         context.handleSessionExpired();
         node('l-user').value='fixture';node('l-pass').value='fixture-password';

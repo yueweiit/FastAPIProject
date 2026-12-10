@@ -1,7 +1,7 @@
 import asyncio
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
@@ -39,6 +39,10 @@ class CreateUserRequest(BaseModel):
 
 class UpdateUserStatusRequest(BaseModel):
     is_active: bool
+
+
+class UpdateInventoryAdjustmentPermissionRequest(BaseModel):
+    can_confirm_inventory_adjustment: StrictBool
 
 
 @router.post("/login", response_model=LoginResponse)
@@ -108,6 +112,7 @@ async def list_users(
             username=item.username,
             role=item.role,
             is_active=item.is_active,
+            can_confirm_inventory_adjustment=item.can_confirm_inventory_adjustment,
             store_id=item.store_id,
             store_name=item.store.name if item.store else None,
             created_at=item.created_at,
@@ -179,15 +184,35 @@ async def update_user_role(
     if user_id == current_user.id:
         raise HTTPException(status_code=400, detail="不能修改自己的角色")
 
-    user = await db.get(User, user_id)
+    user = await db.get(User, user_id, with_for_update=True, populate_existing=True)
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
 
+    if user.role != data.role:
+        user.can_confirm_inventory_adjustment = False
     user.role = data.role
     if data.role == "admin":
         user.store_id = None
     await db.commit()
     return {"ok": True}
+
+
+@router.put("/users/{user_id}/inventory-adjustment-permission")
+async def update_inventory_adjustment_permission(
+    user_id: int,
+    data: UpdateInventoryAdjustmentPermissionRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(RequireAdmin),
+):
+    user = await db.get(User, user_id, with_for_update=True, populate_existing=True)
+    if user is None:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    if user.role != "operator":
+        raise HTTPException(status_code=400, detail={"code": "inventory_adjustment_permission_role",
+            "message": "仅运营账号可设置确认盘点调整权限。"})
+    user.can_confirm_inventory_adjustment = data.can_confirm_inventory_adjustment
+    await db.commit()
+    return {"ok": True, "can_confirm_inventory_adjustment": user.can_confirm_inventory_adjustment}
 
 
 @router.put("/users/{user_id}/password")
