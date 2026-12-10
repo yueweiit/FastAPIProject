@@ -836,6 +836,7 @@ class StoreProfitLossResponse(BaseModel):
     can_edit: bool
     updated_at: datetime | None = None
     rows: list[StoreProfitLossRowResponse]
+    provisional_values: dict[str, StoreProfitLossCell] = Field(default_factory=dict)
     salary_oa_breakdown: StoreProfitLossSalaryBreakdown | None = None
     warnings: list[str] = Field(default_factory=list)
     exchange_rates: list[dict] = Field(default_factory=list)

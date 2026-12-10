@@ -15,9 +15,9 @@ from sqlalchemy.orm import Session
 
 from auth import get_current_user
 from database import Base, get_db
-from models import (InventoryBatch, InventoryCostAdjustment, InventoryCostAdjustmentLine,
+from models import (BatchImpairmentRule, InventoryBatch, InventoryCostAdjustment, InventoryCostAdjustmentLine,
                     FinancialAuditEvent, FinancialExpense, FinancialExpenseSource, FinancialReportVersion, SettlementEntry,
-                    Store, StoreProfitLossReport, User)
+                    Product, Store, StoreProfitLossReport, User)
 from routers import financial_control, reports
 from routers.products import _product_summary_stmt
 from routers.reports import (_store_profit_loss_auto_values, _store_profit_loss_response,
@@ -569,6 +569,40 @@ class FinancialControlsTests(facts.FinancialFactsTests):
         labels = {row[0] for row in book["09-店铺损益表"].values}
         self.assertTrue(set(old_labels.values()).issubset(labels))
         book.close()
+
+    async def test_version_comparison_reports_provisional_changes_separately(self):
+        self.session.add(Product(id=100, sku="VERSION-REVIEW", name="版本核对商品",
+                                 product_type="stable", safe_stock_quantity=0))
+        self.session.flush()
+        arrived = datetime(2026, 9, 1)
+        assigned = InventoryBatch(id=100, product_id=100, batch_no="VERSION-ASSIGNED", user_id=1,
+            quantity=100, remaining_quantity=100, unit_cost=10, purchase_price=10, arrived_at=arrived)
+        pending = InventoryBatch(id=101, product_id=100, batch_no="VERSION-PENDING", user_id=1,
+            quantity=100, remaining_quantity=100, unit_cost=10, purchase_price=10, arrived_at=arrived)
+        self.session.add_all([assigned, pending])
+        self.session.flush()
+        self.session.add(BatchImpairmentRule(batch_id=pending.id, effective_date=arrived.date(), is_explicit=True))
+        self.session.commit()
+        month = arrived.date()
+        options = {"oa_values": {"office": {}, "salaries": {}, "shared_admin_by_store": {}},
+                   "active_store_count": 2}
+        old = await save_version(self.db, self.admin, FinancialVersionRequest(
+            request_key="provisional-version-before", store_id=7, report_month=month), **options)
+        await self.db.commit()
+        saved = copy.deepcopy(old.payload)
+
+        assigned.unit_cost = assigned.purchase_price = Decimal(20)
+        await self.db.commit()
+        self.session.info.clear()
+        comparison = await compare_version(self.db, self.admin, old, **options)
+        self.assertTrue(comparison["changed"])
+        self.assertEqual(comparison["changes"], [])
+        accruals = [row for row in comparison["provisional_changes"] if row["key"] == "inventory_impairment"]
+        self.assertEqual([row["period"] for row in accruals], ["current", "ytd"])
+        for row in accruals:
+            self.assertEqual((Decimal(row["previous"]), Decimal(row["current"]), row["difference"]),
+                             (Decimal(311), Decimal(601), Decimal(290)))
+        self.assertEqual(old.payload, saved)
 
     async def test_ownership_change_preserves_saved_version_and_exports_reserve_transfers(self):
         from services.batch_impairment_history import save_change

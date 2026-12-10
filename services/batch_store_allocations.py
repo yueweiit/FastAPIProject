@@ -217,7 +217,7 @@ def _opening_units(replay, batch, rule):
     return None if None in (accrued, written, counted) else accrued - written - counted
 
 
-def _ambiguous_writeoff(replay, batch, store_id, start, end):
+def _ambiguous_writeoff(replay, batch, store_id, start, end, *, separate_unassigned=False):
     if all(rule.is_explicit for _a, _b, rule in rule_segments(batch, start, end)):
         return False
     for item in replay.writeoffs_by_batch.get(batch.id, []):
@@ -228,15 +228,20 @@ def _ambiguous_writeoff(replay, batch, store_id, start, end):
         if rule.is_explicit or item.units == 0:
             continue
         owner = rule.stores[0]["id"] if rule.stores else None
+        if owner is None and separate_unassigned:
+            continue
         if owner != sale.store_id and store_id in (owner, sale.store_id):
             return True
     return False
 
 
-def allocated_provision_period(replay, batch, store_id, start, end, *, writeoff=False, explicit_only=False):
+def allocated_provision_period(replay, batch, store_id, start, end, *, writeoff=False, explicit_only=False,
+                               separate_unassigned=False):
     """分摊累计值后取期间差，避免本月/上月/YTD各自舍入造成尾差不勾稽。"""
     totals = replay.written_off_units if writeoff else replay.accrued_units
-    if writeoff and not explicit_only and _ambiguous_writeoff(replay, batch, store_id, start, end):
+    if writeoff and not explicit_only and _ambiguous_writeoff(
+        replay, batch, store_id, start, end, separate_unassigned=separate_unassigned,
+    ):
         return None
     values = []
     for left, right, rule in rule_segments(batch, start, end):
@@ -258,13 +263,21 @@ def allocated_provision_period(replay, batch, store_id, start, end, *, writeoff=
     return None if None in values else sum(values, Decimal(0))
 
 
-def has_unassigned_provision(replay, batch, start, end):
-    """按实际金额判断待分配影响；已知零成本不污染损益，未知数量仍待核对。"""
-    return any(rule.is_explicit and not rule.stores and any(
-        units is None or batch.unit_cost * units != 0
-        for units in (replay.accrued_units(batch.id, left, right),
-                      replay.written_off_units(batch.id, left, right)))
-        for left, right, rule in rule_segments(batch, start, end))
+def unassigned_provision_amounts(replay, batch, start, end):
+    """汇总没有生效店铺的期间计提和转销，保留未知金额及原始精度。"""
+    periods = [(left, right) for left, right, rule in rule_segments(batch, start, end)
+               if not rule.stores]
+
+    def amount_for(units_between):
+        total = Decimal(0)
+        for left, right in periods:
+            units = units_between(batch.id, left, right)
+            if units is None:
+                return None
+            total += batch.unit_cost * units
+        return total
+
+    return amount_for(replay.accrued_units), amount_for(replay.written_off_units)
 
 
 def allocated_count_provision_period(replay, batch, store_id, start, end):

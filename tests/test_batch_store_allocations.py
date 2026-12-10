@@ -14,9 +14,10 @@ from routers.batches import router as batch_router
 from routers.finance_masters import router as master_router
 from routers.reports import (_load_inventory_impairment_report_rows, _month_periods,
                              _product_line_profit_data, _store_provision_financial_values,
-                             _build_inventory_impairment_workbook, _workbook_bytes_with_formula_cache)
+                             _build_inventory_impairment_workbook, _workbook_bytes_with_formula_cache,
+                             router as reports_router)
 from services.batch_store_allocations import (AssignedBatch, allocated_amount, allocated_batch_amount, allocated_provision_period,
-                                             allocated_provision_balance, has_unassigned_provision)
+                                             allocated_provision_balance, unassigned_provision_amounts)
 from services.inventory_provision_movements import ProvisionAccrual, ProvisionReplay, ProvisionSale, ProvisionWriteoff
 from services.inventory_impairment import InventoryLayer
 from services.inventory_provision_movements import replay_inventory_provisions
@@ -86,8 +87,10 @@ class BatchStoreAllocationTests(unittest.IsolatedAsyncioTestCase):
         periods = {"current": (date(2026,9,1),date(2026,9,3))}
         for owner in (7,8):
             values = await _store_provision_financial_values(InventoryReadSession(self.session),owner,periods)
-            self.assertIsNone(values["inventory_impairment"]["current"])
-            self.assertTrue(values["_warnings"])
+            self.assertEqual(values["inventory_impairment"]["current"], 10 if owner == 7 else 0)
+            pending_amounts = values["_pending_impairment"]["current"]
+            self.assertEqual(pending_amounts["batch_count"], 2)
+            self.assertEqual(pending_amounts["inventory_impairment"], Decimal(20))
 
     async def test_voided_unassigned_batch_restores_known_accruals_for_all_stores(self):
         periods = {"current": (date(2026, 9, 1), date(2026, 9, 3)),
@@ -104,8 +107,10 @@ class BatchStoreAllocationTests(unittest.IsolatedAsyncioTestCase):
         self.session.info.clear()
         for owner in baseline:
             values = await _store_provision_financial_values(InventoryReadSession(self.session), owner, periods)
-            self.assertIsNone(values["inventory_impairment"]["current"])
-            self.assertIsNone(values["inventory_writeoff"]["current"])
+            for key in ("inventory_impairment", "inventory_writeoff"):
+                self.assertEqual(values[key], baseline[owner][key])
+            self.assertEqual(set(values["_pending_impairment"]), {"current", "ytd"})
+            self.assertEqual(values["_pending_impairment"]["current"]["inventory_impairment"], Decimal(10))
         voided = await self.client.post(f"/batches/{row['id']}/void", json={
             "edit_version": row["edit_version"], "reason": "重复录入",
         })
@@ -131,15 +136,156 @@ class BatchStoreAllocationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(values['inventory_impairment']['current'],0)
             self.assertEqual(values['inventory_writeoff']['current'],0)
             self.assertEqual(values['_warnings'],[])
+            self.assertEqual(values['_pending_impairment'], {})
 
-    async def test_pending_provision_checks_amount_without_masking_unknown_units(self):
+    def test_pending_provision_checks_amount_without_masking_unknown_units(self):
         from services.batch_impairment_history import StoreRule
-        for cost,accrued,written,expected in [('10',0,0,False),('0',1,0,False),('0',0,1,False),
-                ('0.0001',1,0,True),('0',None,0,True),('10',0,None,True)]:
+        for cost, accrued, written, expected in [
+            ('10', 0, 0, (0, 0)), ('0', 1, 1, (0, 0)), ('0.0001', 1, 0, (Decimal('0.0001'), 0)),
+            ('0', None, 0, (None, 0)), ('10', 0, None, (0, None)),
+        ]:
             with self.subTest(cost=cost,accrued=accrued,written=written):
                 batch=AssignedBatch(SimpleNamespace(id=999,unit_cost=Decimal(cost)),[],[StoreRule(date.min,[],True)])
                 replay=SimpleNamespace(accrued_units=lambda *args:accrued,written_off_units=lambda *args:written)
-                self.assertEqual(has_unassigned_provision(replay,batch,date(2026,9,1),date(2026,10,1)),expected)
+                self.assertEqual(unassigned_provision_amounts(replay,batch,date(2026,9,1),date(2026,10,1)),expected)
+
+    async def test_pending_accrual_and_writeoff_follow_assignment_dates(self):
+        self.assertEqual((await self.save([7])).status_code, 200)
+        response = await self.client.post("/batches", json={"product_id": 1, "quantity": 100,
+            "total_amount": "1000", "arrived_at": "2026-09-01T00:00:00"})
+        self.assertEqual(response.status_code, 200, response.text)
+        batch_id = response.json()["id"]
+        self.add_sale(3, batch_id, 10, datetime(2026, 9, 15), 8)
+        self.session.get(InventoryBatch, batch_id).remaining_quantity = 90
+        self.session.commit()
+        with patch("services.batch_impairment_history.business_today", return_value=date(2026, 10, 1)):
+            response = await self.save([8], mode="from_change_date", batch_id=batch_id)
+        self.assertEqual(response.status_code, 200, response.text)
+        periods = _month_periods(date(2026, 10, 1))
+        values = await _store_provision_financial_values(InventoryReadSession(self.session), 8, periods)
+        pending = values["_pending_impairment"]
+        self.assertEqual(set(pending), {"previous", "ytd"})
+        self.assertEqual(pending["previous"], pending["ytd"])
+        self.assertEqual(pending["previous"]["batch_count"], 1)
+        self.assertEqual(pending["previous"]["inventory_impairment"], Decimal(275))
+        self.assertEqual(pending["previous"]["inventory_writeoff"], Decimal(14))
+        self.assertEqual(values["inventory_impairment"]["current"], Decimal(279))
+        self.assertEqual(values["inventory_impairment"]["previous"], 0)
+        response = await self.save([8], mode="from_arrival", batch_id=batch_id)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.session.info.clear()
+        reassigned = await _store_provision_financial_values(InventoryReadSession(self.session), 8, periods)
+        self.assertEqual(reassigned["_pending_impairment"], {})
+        self.assertEqual(reassigned["inventory_impairment"]["previous"], Decimal(275))
+        self.assertEqual(reassigned["inventory_writeoff"]["previous"], Decimal(14))
+
+    async def test_affected_store_reports_and_admin_attachment_reconcile(self):
+        self.app.include_router(reports_router)
+        self.assertEqual((await self.save([7])).status_code, 200)
+        response = await self.client.post("/batches", json={"product_id": 1, "quantity": 100,
+            "total_amount": "1000", "arrived_at": "2026-09-01T00:00:00"})
+        self.assertEqual(response.status_code, 200, response.text)
+        new_batch_no = response.json()["batch_no"]
+        self.session.add(InventoryBatch(product_id=1, batch_no="LEGACY-UNLINKED", user_id=None,
+            quantity=100, remaining_quantity=100, unit_cost=10, purchase_price=10,
+            arrived_at=datetime(2026, 9, 1)))
+        self.session.commit()
+
+        month = {"report_month": "2026-09-01"}
+        with patch("routers.reports._load_profit_loss_oa_values", new=AsyncMock(return_value={
+            "office": {}, "shared_admin": {}, "salaries": {},
+        })):
+            response = await self.client.get("/reports/store-profit-loss", params={**month, "store_id": 7})
+            self.assertEqual(response.status_code, 200, response.text)
+            report = response.json()
+            self.assertIsNone(next(row["value"]["current"] for row in report["rows"]
+                                   if row["key"] == "inventory_impairment"))
+            attributed = Decimal(report["provisional_values"]["inventory_impairment"]["current"])
+            self.assertGreater(attributed, 0)
+
+            response = await self.client.get("/reports/store-profit-loss-summary", params=month)
+            self.assertEqual(response.status_code, 200, response.text)
+            summary = response.json()
+            self.assertEqual(summary["unassigned_batch_count"], 2)
+            self.assertEqual({item["batch_no"]: Decimal(item["inventory_impairment"])
+                              for item in summary["unassigned_batches"]},
+                             {new_batch_no: Decimal(290), "LEGACY-UNLINKED": Decimal(290)})
+            accrual = next(row for row in summary["rows"] if row["key"] == "inventory_impairment")
+            self.assertEqual([Decimal(value) for value in accrual["provisional_values"]], [attributed, Decimal(0)])
+            self.assertEqual(Decimal(accrual["unassigned_value"]), 580)
+            detail = await self.client.get("/reports/inventory-impairment", params={"report_date": "2026-09-30"})
+            self.assertEqual(detail.status_code, 200, detail.text)
+            total = sum(Decimal(str(item["monthly_total_impairment_amount"])) for item in detail.json())
+            self.assertEqual(total, 790)
+            self.assertEqual(Decimal(accrual["total_including_unassigned"]), total)
+
+            response = await self.client.get("/reports/financial-attachments/export", params={
+                **month, "store_id": 7, "report_date": "2026-09-30",
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            workbook = load_workbook(BytesIO(response.content), data_only=True)
+            sheet = workbook["10-各店铺损益汇总表"]
+            row = next(cells for cells in sheet if cells[0].value == "  本期存货跌价计提")
+            self.assertEqual([cell.value for cell in row[1:5]], [float(attributed), 0, 580, float(total)])
+            self.assertEqual(next(row[:4] for row in sheet.values if row[0] == "LEGACY-UNLINKED"),
+                             ("LEGACY-UNLINKED", "SKU-1", 290, 0))
+            workbook.close()
+
+            self.actor.role = "operator"
+            self.assertEqual((await self.client.get("/reports/store-profit-loss-summary", params=month)).status_code, 403)
+            response = await self.client.get("/reports/store-profit-loss", params=month)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertNotIn("unassigned_batch_count", response.json())
+            self.assertNotIn("unassigned_batches", response.json())
+            self.assertEqual(Decimal(response.json()["provisional_values"]["inventory_impairment"]["current"]), attributed)
+
+    async def test_midmonth_unassigned_details_use_the_profit_loss_month(self):
+        self.app.include_router(reports_router)
+        self.assertEqual((await self.save([7])).status_code, 200)
+        legacy = InventoryBatch(product_id=1, batch_no="LEGACY-MIDMONTH", user_id=None,
+            quantity=100, remaining_quantity=90, unit_cost=10, purchase_price=10,
+            arrived_at=datetime(2026, 9, 1))
+        self.session.add(legacy)
+        self.session.flush()
+        self.add_sale(3, legacy.id, 10, datetime(2026, 9, 10), 8)
+        self.session.commit()
+        self.session.refresh(legacy)
+        original = await self.batch(legacy.id)
+        with patch("services.batch_impairment_history.business_today", return_value=date(2026, 9, 15)):
+            response = await self.client.put(f"/batches/{legacy.id}/impairment-stores", json={
+                "impairment_store_ids": [8], "impairment_change_mode": "from_change_date",
+                "edit_version": original["edit_version"],
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertFalse(response.json()["impairment_store_history"][0]["is_explicit"])
+        self.session.info.clear()
+
+        month = {"report_month": "2026-09-01"}
+        with patch("routers.reports._load_profit_loss_oa_values", new=AsyncMock(return_value={
+            "office": {}, "shared_admin": {}, "salaries": {},
+        })):
+            response = await self.client.get("/reports/store-profit-loss-summary", params=month)
+            self.assertEqual(response.status_code, 200, response.text)
+            summary = response.json()
+            self.assertEqual(summary["unassigned_batch_count"], 1)
+            item, = summary["unassigned_batches"]
+            self.assertEqual((item["batch_no"], item["sku"]), (legacy.batch_no, "SKU-1"))
+            self.assertEqual(Decimal(item["inventory_impairment"]), 126)
+            self.assertEqual(Decimal(item["inventory_writeoff"]), 9)
+            accrual = next(row for row in summary["rows"] if row["key"] == "inventory_impairment")
+            self.assertEqual(Decimal(accrual["provisional_values"][1]), 144)
+            writeoff = next(row for row in summary["rows"] if row["key"] == "inventory_writeoff")
+            self.assertEqual(Decimal(writeoff["provisional_values"][1]), 0)
+
+            response = await self.client.get("/reports/financial-attachments/export", params={
+                **month, "store_id": 7, "report_date": "2026-10-31",
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        workbook = load_workbook(BytesIO(response.content), data_only=True)
+        self.addCleanup(workbook.close)
+        rows = list(workbook["10-各店铺损益汇总表"].values)
+        self.assertIn(("待分配跌价明细", "2026-09"), [row[:2] for row in rows])
+        self.assertIn((legacy.batch_no, "SKU-1", 126, 9), [row[:4] for row in rows])
 
     async def test_batch_edit_can_keep_unassigned_without_forcing_assignment(self):
         response = await self.save(omit=True)

@@ -56,7 +56,7 @@ from services.inventory_provision_data import load_inventory_provision_data
 from services.cost_layers import fifo_cost_groups, load_cost_layers, unit_adjustment
 from services.batch_store_allocations import (allocated_batch_amount, allocated_count_provision_period,
                                              allocated_provision_period, allocated_provision_balance,
-                                             allocated_provision_transfers, has_unassigned_provision)
+                                             allocated_provision_transfers, unassigned_provision_amounts)
 from services.batch_impairment_history import rule_at, rule_segments
 from services.inventory_impairment import (
     InventoryLayer,
@@ -186,6 +186,10 @@ STORE_PROFIT_LOSS_ROW_KEYS = {
     key for key, _label, _kind, _source in STORE_PROFIT_LOSS_ROWS
 }
 STORE_PROFIT_LOSS_PERIODS = ("current", "previous", "ytd")
+PROFIT_LOSS_PERIOD_LABELS = {"current": "本月", "previous": "上月", "ytd": "本年累计"}
+PROFIT_LOSS_PROFIT_KEYS = ("operating_profit", "net_profit")
+PROFIT_LOSS_PROVISION_KEYS = ("inventory_impairment", "inventory_writeoff")
+PROFIT_LOSS_UNASSIGNED_LABEL = "待分配跌价"
 
 
 def _previous_month_end(value: date) -> date:
@@ -346,12 +350,30 @@ def _build_store_profit_loss_values(
                 get("operating_profit") + get("non_operating_income")
                 - get("non_operating_expense") - get("income_tax_expense")
             )
+    pending = auto_values.get("_pending_impairment", {})
+    provisional = defaultdict(dict)
+    for period, amounts in pending.items():
+        affected = (*amounts["affected_keys"], "asset_impairment_loss", *PROFIT_LOSS_PROFIT_KEYS)
+        for key in affected:
+            if values[key][period] is not None:
+                provisional[key][period] = values[key][period]
+            values[key][period] = None
+    values["_provisional_values"] = dict(provisional)
+    values["_pending_impairment"] = pending
     values["_warnings"] = [*auto_values.get("_warnings", []), *manual_values.get("_warnings", [])]
     values["_exchange_rates"] = auto_values.get("_exchange_rates", [])
     values["_fulfillment_counts"] = auto_values.get("_fulfillment_counts", {})
     values["_calculation_policy"] = STORE_PROFIT_LOSS_POLICY
     values["_unknown"] = manual_values.get("_unknown", {})
     return values
+
+
+def _profit_loss_pending_warnings(pending):
+    return [
+        f"{PROFIT_LOSS_PERIOD_LABELS[period]}有 {amounts['batch_count']} 个批次跌价待分配。"
+        "显示已归属金额，可计算的利润标为暂算。管理员可在各店铺损益汇总核对批次。"
+        for period, amounts in pending.items()
+    ]
 
 
 def _store_sale_scope(store_id: int):
@@ -497,7 +519,7 @@ async def _store_profit_loss_auto_values(
         if count:
             for key in ("product_purchase_cost", "head_logistics_cost", "inventory_other_cost", "inventory_impairment", "inventory_writeoff"):
                 auto_values[key][period] = None
-            label = {"current": "本月", "previous": "上月", "ytd": "本年累计"}[period]
+            label = PROFIT_LOSS_PERIOD_LABELS[period]
             warnings.append(f"{label}有{count}条销售成本明细引用已作废批次，相关成本、跌价准备及利润待核对。")
     if active_store_count is None:
         active_store_count = await db.scalar(
@@ -714,13 +736,14 @@ async def _store_profit_loss_response(
         can_edit=user.role in ("admin", "operator"),
         updated_at=report.updated_at if report else None,
         rows=rows,
+        provisional_values=values["_provisional_values"],
         salary_oa_breakdown=auto_values.get("_salary_oa_breakdown"),
         exchange_rates=auto_values.get("_exchange_rates", []),
         exchange_rate_settings=[fx_setting(currency, settings.get(currency))
                                 for currency in sorted(currencies - {"CNY"})],
         fulfillment_order_counts=auto_values.get("_fulfillment_counts", {}),
         calculation_policy=STORE_PROFIT_LOSS_POLICY,
-        warnings=values.get("_warnings", []),
+        warnings=[*values["_warnings"], *_profit_loss_pending_warnings(values["_pending_impairment"])],
     )
 
 
@@ -776,11 +799,15 @@ async def get_profit_loss_summary(
         raise HTTPException(400, detail="核算月份必须传入该月第一天")
     count, oa_values = await _prepare_profit_loss_oa_values(db, report_month, True)
     store_reports = await _load_active_store_profit_loss_values(db, report_month, count, oa_values)
+    _, _, pending_periods = await _load_store_provision_context(db, _month_periods(report_month))
+    pending = pending_periods.get("current")
     return jsonable_encoder({
         "report_month": report_month.strftime("%Y-%m"),
         "stores": [{"id": store.id, "name": store.name, "warnings": values.get("_warnings", [])}
                    for store, values in store_reports],
-        "rows": _store_profit_loss_summary_rows(store_reports),
+        "unassigned_batch_count": pending["batch_count"] if pending else 0,
+        "unassigned_batches": pending["batches"] if pending else [],
+        "rows": _store_profit_loss_summary_rows(store_reports, pending),
     }, custom_encoder={Decimal: str})
 
 
@@ -1152,6 +1179,11 @@ def _format_profit_loss_sheet(sheet, first_data_row: int, last_data_row: int, ro
                 cell.fill = PatternFill("solid", fgColor="FFF2CC")
 
 
+def _profit_loss_provisional_format(key):
+    label = "暂算" if key in PROFIT_LOSS_PROFIT_KEYS else "已归属"
+    return f'¥#,##0.00"（{label}）"'
+
+
 def _build_store_profit_loss_sheet(
     workbook: Workbook,
     store: Store,
@@ -1165,20 +1197,29 @@ def _build_store_profit_loss_sheet(
     sheet.append(headers)
     # 固定月度版本传入归档行定义，实时附件采用当前展示行。
     if row_definitions is None:
-        row_definitions = [row for row in STORE_PROFIT_LOSS_ROWS if row[0] != "inventory_writeoff"]
+        row_definitions = STORE_PROFIT_LOSS_ROWS
     definitions = [row for row in row_definitions if row[0] in values]
+    provisional_cells = []
     for key, label, _kind, _source in definitions:
+        amounts = []
+        provisional = values.get("_provisional_values", {}).get(key, {})
+        for column, period in enumerate(STORE_PROFIT_LOSS_PERIODS, 2):
+            amount = values[key].get(period)
+            if amount is None and provisional.get(period) is not None:
+                amount = provisional[period]
+                provisional_cells.append((sheet.max_row + 1, column, key))
+            amounts.append(_excel_number(amount))
         sheet.append([
-            label,
-            _excel_number(values[key].get("current")),
-            _excel_number(values[key].get("previous")),
-            _excel_number(values[key].get("ytd")),
+            label, *amounts,
             str(remarks.get(key, "")) if isinstance(remarks, dict) else "",
         ])
+        sheet.cell(sheet.max_row, 5).data_type = "s"
     first_data_row = 2
     last_data_row = 1 + len(definitions)
     _style_financial_sheet(sheet, headers)
     _format_profit_loss_sheet(sheet, first_data_row, last_data_row, definitions)
+    for row_number, column, key in provisional_cells:
+        sheet.cell(row_number, column).number_format = _profit_loss_provisional_format(key)
     metadata = [
         ["店铺", store.name, None, None, None],
         ["所属平台", store.platform, None, None, None],
@@ -1190,7 +1231,8 @@ def _build_store_profit_loss_sheet(
     counts = values.get("_fulfillment_counts", {})
     if counts:
         metadata.append(["履约订单数", f"本月{counts.get('current', 0)}单，上月{counts.get('previous', 0)}单，本年累计{counts.get('ytd', 0)}单", None, None, None])
-    metadata.extend([["待核对", note, None, None, None] for note in values.get("_warnings", [])])
+    warnings = [*values.get("_warnings", []), *_profit_loss_pending_warnings(values.get("_pending_impairment", {}))]
+    metadata.extend([["待核对", note, None, None, None] for note in warnings])
     for row in metadata:
         sheet.append(row)
     for row_number in range(last_data_row + 1, sheet.max_row + 1):
@@ -1204,6 +1246,8 @@ def _build_store_profit_loss_sheet(
     widths = {"A": 28, "B": 16, "C": 16, "D": 16, "E": 42}
     for column, width in widths.items():
         sheet.column_dimensions[column].width = width
+    for column in {column for _row, column, _key in provisional_cells}:
+        sheet.column_dimensions[sheet.cell(1, column).column_letter].width = 22
     sheet.auto_filter.ref = f"A1:E{last_data_row}"
     sheet.print_title_rows = "1:1"
     sheet.print_area = f"A1:E{sheet.max_row}"
@@ -1213,9 +1257,16 @@ def _build_store_profit_loss_sheet(
     sheet.sheet_properties.pageSetUpPr.fitToPage = True
 
 
-def _store_profit_loss_summary_rows(store_reports):
+def _store_profit_loss_summary_rows(store_reports, pending=None):
     rows = []
     revenue_total = _sum_known(values["operating_revenue"].get("current") for _store, values in store_reports)
+    pending_amounts = {}
+    if pending:
+        accrued, written_off = (pending[key] for key in PROFIT_LOSS_PROVISION_KEYS)
+        net = _subtract_known(accrued, written_off)
+        pending_amounts = {"inventory_impairment": accrued, "inventory_writeoff": written_off,
+                           "asset_impairment_loss": net,
+                           **dict.fromkeys(PROFIT_LOSS_PROFIT_KEYS, None if net is None else -net)}
     for key, label, _kind, _source in STORE_PROFIT_LOSS_ROWS:
         store_values = [
             (values[key].get("current") if key in STORE_PROFIT_LOSS_AUTO_KEYS | STORE_PROFIT_LOSS_FORMULA_KEYS
@@ -1228,29 +1279,53 @@ def _store_profit_loss_summary_rows(store_reports):
         else:
             total = _sum_known(store_values)
             ratio = _margin_known(total, revenue_total)
-        rows.append({"key": key, "label": label, "kind": _kind,
-                     "values": store_values, "total": total, "ratio": ratio})
+        row = {"key": key, "label": label, "kind": _kind,
+               "values": store_values, "total": total, "ratio": ratio}
+        if key in pending_amounts:
+            provisional = [values.get("_provisional_values", {}).get(key, {}).get("current")
+                           for _store, values in store_reports]
+            shown_store_values = [value if value is not None else fallback
+                                  for value, fallback in zip(store_values, provisional)]
+            pending_amount = pending_amounts[key]
+            combined = _sum_known([*shown_store_values, pending_amount])
+            row.update(provisional_values=provisional, unassigned_value=pending_amount,
+                       total_including_unassigned=combined,
+                       ratio_including_unassigned=_margin_known(combined, revenue_total))
+        rows.append(row)
     return rows
 
 
 def _build_store_profit_loss_summary_sheet(
     workbook: Workbook,
     store_reports: list[tuple[Store, dict[str, dict[str, Decimal | None]]]],
-    report_month: date,
+    report_month: date, pending=None,
 ) -> None:
     sheet = workbook.create_sheet(STORE_PROFIT_LOSS_SUMMARY_SHEET)
-    headers = ["项目"] + [store.name for store, _values in store_reports] + ["合计", "占比"]
+    headers = ["项目", *(store.name for store, _values in store_reports)]
+    if pending:
+        headers.append(PROFIT_LOSS_UNASSIGNED_LABEL)
+    headers.extend(("合计", "占比"))
     sheet.append(headers)
-    rows = [row for row in _store_profit_loss_summary_rows(store_reports) if row["key"] != "inventory_writeoff"]
+    rows = _store_profit_loss_summary_rows(store_reports, pending)
     for row in rows:
-        sheet.append([row["label"], *[_excel_number(value) for value in row["values"]],
-                      _excel_number(row["total"]), _excel_number(row["ratio"])])
+        provisional = row.get("provisional_values", [None] * len(store_reports))
+        amounts = [_excel_number(value if value is not None else fallback)
+                   for value, fallback in zip(row["values"], provisional)]
+        if pending:
+            pending_value = row.get("unassigned_value")
+            amounts.append("待核对" if "unassigned_value" in row and pending_value is None else _excel_number(pending_value))
+        total = row.get("total_including_unassigned", row["total"])
+        ratio = row.get("ratio_including_unassigned", row["ratio"])
+        sheet.append([row["label"], *amounts, _excel_number(total), _excel_number(ratio)])
     last_data_row = 1 + len(rows)
     _style_financial_sheet(sheet, headers)
     for row_number, row in enumerate(rows, start=2):
         key = row["key"]
         for column in range(2, len(headers) + 1):
             sheet.cell(row_number, column).number_format = "0.00%" if key == "gross_margin" or column == len(headers) else '¥#,##0.00'
+        for column, value in enumerate(row.get("provisional_values", []), 2):
+            if value is not None:
+                sheet.cell(row_number, column).number_format = _profit_loss_provisional_format(key)
         if key == "gross_margin":
             sheet.cell(row_number, len(headers)).number_format = "General"
         if row["kind"] == "formula":
@@ -1259,15 +1334,31 @@ def _build_store_profit_loss_summary_sheet(
                 cell.font = Font(name="等线", size=10, bold=True)
     sheet.append(["店铺数量", len(store_reports)] + [None] * (len(headers) - 2))
     sheet.append(["核算期间", f"{report_month.year}年{report_month.month}月"] + [None] * (len(headers) - 2))
+    if pending:
+        for note in _profit_loss_pending_warnings({"current": pending}):
+            sheet.append(["待核对", note])
     for store, values in store_reports:
         for note in values.get("_warnings", []):
             sheet.append(["待核对", f"{store.name}：{note}"] + [None] * (len(headers) - 2))
+    if pending and (batches := pending.get("batches")):
+        sheet.append(["待分配跌价明细", report_month.strftime("%Y-%m")])
+        sheet.append(["批次号", "SKU", "待分配计提（元）", "待分配转销（元）"])
+        for cell in sheet[sheet.max_row]:
+            cell.fill = PatternFill("solid", fgColor="EEF3F8")
+            cell.font = Font(name="等线", size=10, bold=True)
+        for batch in batches:
+            amounts = ["待核对" if batch[key] is None else _excel_number(batch[key])
+                       for key in PROFIT_LOSS_PROVISION_KEYS]
+            sheet.append([batch["batch_no"], batch["sku"], *amounts])
+            batch_no_cell, sku_cell, accrual_cell, writeoff_cell = sheet[sheet.max_row][:4]
+            batch_no_cell.data_type = sku_cell.data_type = "s"
+            accrual_cell.number_format = writeoff_cell.number_format = '¥#,##0.00'
     for row_number in range(last_data_row + 1, sheet.max_row + 1):
         for column in range(1, len(headers) + 1):
             sheet.cell(row_number, column).alignment = Alignment(vertical="center", wrap_text=True)
     sheet.column_dimensions["A"].width = 28
     for column in range(2, len(headers) + 1):
-        sheet.column_dimensions[sheet.cell(1, column).column_letter].width = 16
+        sheet.column_dimensions[sheet.cell(1, column).column_letter].width = 22 if pending else 16
     sheet.column_dimensions[sheet.cell(1, len(headers)).column_letter].width = 14
     sheet.auto_filter.ref = f"A1:{sheet.cell(last_data_row, len(headers)).coordinate}"
     sheet.print_title_rows = "1:1"
@@ -1744,14 +1835,43 @@ async def _sale_provision_adjustments(db, as_of: date) -> dict:
     return result
 
 
-async def _store_provision_financial_values(db, store_id: int, periods: dict) -> dict:
+async def _load_store_provision_context(db, periods):
     as_of = max(end for _start, end in periods.values()) - timedelta(days=1)
     # 从各期回放排除作废批次。引用它们的实际出库由损益成本入口单独复核。
     batch_rows, _sale_rows, replay = await _load_inventory_provision_data(db, as_of)
+    cache = getattr(db, "info", None)
+    cache_key = ("holding_inventory_provisions", "unassigned", tuple(periods.items()))
+    if isinstance(cache, dict) and cache_key in cache:
+        return batch_rows, replay, cache[cache_key]
+
+    batches = [(batch, sku) for batch, sku, *_ in batch_rows
+               if any(not rule.stores for rule in (batch.allocation_rules or [rule_at(batch, date.min)]))]
+    pending = {}
+    for period, (start, end) in periods.items():
+        details = []
+        for batch, sku in batches:
+            accrued, written_off = unassigned_provision_amounts(replay, batch, start, end)
+            if (accrued, written_off) != (0, 0):
+                details.append({"batch_no": batch.batch_no, "sku": sku,
+                                "inventory_impairment": accrued, "inventory_writeoff": written_off})
+        if details:
+            pending[period] = {
+                "batch_count": len(details),
+                "batches": details,
+                **{key: _sum_known(row[key] for row in details) for key in PROFIT_LOSS_PROVISION_KEYS},
+                "affected_keys": tuple(key for key in PROFIT_LOSS_PROVISION_KEYS
+                                       if any(row[key] != 0 for row in details)),
+            }
+    if isinstance(cache, dict):
+        cache[cache_key] = pending
+    return batch_rows, replay, pending
+
+
+async def _store_provision_financial_values(db, store_id: int, periods: dict) -> dict:
+    batch_rows, replay, pending = await _load_store_provision_context(db, periods)
     batch_info = {row[0].id: (row[0].unit_cost, row[6]) for row in batch_rows}
     assignment_map = {row[0].id: bool(row[0].impairment_stores or row[0].allocation_rules) for row in batch_rows}
-    result = {"inventory_impairment": {}, "inventory_writeoff": {}, "_warnings": []}
-    labels = {"current": "本月", "previous": "上月", "ytd": "本年累计"}
+    result = {"inventory_impairment": {}, "inventory_writeoff": {}, "_pending_impairment": pending, "_warnings": []}
     for period, (start, end) in periods.items():
         accrued_parts = [_cost_units(batch_info[item.batch_id][0], item.units)
                             for item in replay.accruals
@@ -1768,8 +1888,8 @@ async def _store_provision_financial_values(db, store_id: int, periods: dict) ->
             if not start <= sale.sold_at.date() < end:
                 continue
             cost, owner = batch_info[sale.batch_id]
-            stores = assignment_map.get(sale.batch_id, [])
-            if stores:
+            # 无归属的转销统一进入待分配，已知归属但与销售店铺冲突时继续核对。
+            if assignment_map[sale.batch_id] or owner is None:
                 continue
             if store_id not in (owner, sale.store_id):
                 continue
@@ -1777,17 +1897,17 @@ async def _store_provision_financial_values(db, store_id: int, periods: dict) ->
                 ambiguous = True
             elif owner == store_id and sale.store_id == store_id:
                 transfers.append(_cost_units(cost, item.units))
-        transfers.extend(allocated_provision_period(replay, batch, store_id, start, end, writeoff=True)
-            for batch, *_ in batch_rows if batch.impairment_stores or batch.allocation_rules)
+        transfers.extend(allocated_provision_period(
+            replay, batch, store_id, start, end, writeoff=True, separate_unassigned=True,
+        ) for batch, *_ in batch_rows if batch.impairment_stores or batch.allocation_rules)
         transferred = _sum_known(transfers)
-        if ambiguous or transferred is None or any(
-            has_unassigned_provision(replay, batch, start, end) for batch, *_ in batch_rows
-        ):
+        if ambiguous or transferred is None:
             accrued = transferred = None
         result["inventory_impairment"][period] = accrued
         result["inventory_writeoff"][period] = transferred
         if accrued is None or transferred is None:
-            result["_warnings"].append(f"{labels[period]}存在历史流水异常或跨店/缺失店铺归属，跌价相关金额及受影响利润待核对，未以0代替。")
+            label = PROFIT_LOSS_PERIOD_LABELS[period]
+            result["_warnings"].append(f"{label}存在历史流水异常或跨店/缺失店铺归属，跌价相关金额及受影响利润待核对，未以0代替。")
     return result
 
 
@@ -2103,7 +2223,9 @@ def _render_financial_attachments_export(
     workbook, formula_cache = _build_inventory_impairment_workbook(inventory_rows, report_date)
     _build_store_profit_loss_sheet(workbook, selected_store, report_month, selected_values, selected_remarks)
     if store_reports is not None:
-        _build_store_profit_loss_summary_sheet(workbook, store_reports, report_month)
+        _build_store_profit_loss_summary_sheet(
+            workbook, store_reports, report_month, selected_values["_pending_impairment"].get("current"),
+        )
     _build_product_line_profit_sheet(workbook, product_line_rows, report_month)
     _build_inventory_impairment_summary_sheet(
         workbook, _summarize_inventory_impairment_rows(inventory_rows), report_date,

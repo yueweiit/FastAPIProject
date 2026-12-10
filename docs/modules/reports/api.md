@@ -16,7 +16,7 @@
 | 方法与路径 | 处理函数 | 权限依赖 | 主要输入 | 响应 |
 | --- | --- | --- | --- | --- |
 | `GET /reports/store-profit-loss` | [get_store_profit_loss](../../../routers/reports.py) | admin/operator/viewer | report_month、store_id | StoreProfitLossResponse |
-| `GET /reports/store-profit-loss-summary` | [get_profit_loss_summary](../../../routers/reports.py) | admin | report_month | 启用店铺的本月金额、合计、占比及核对提示 |
+| `GET /reports/store-profit-loss-summary` | [get_profit_loss_summary](../../../routers/reports.py) | admin | report_month | 启用店铺本月金额、待分配跌价、合计、占比及核对提示 |
 | `PUT /reports/store-profit-loss` | [update_store_profit_loss](../../../routers/reports.py) | admin/operator | StoreProfitLossUpdateRequest | StoreProfitLossResponse |
 | `GET /reports/store-exchange-rate/reference` | [store_exchange_rate_reference](../../../routers/reports.py) | admin/operator/viewer | store_id、report_month、currency | 自动参考汇率 |
 | `PUT /reports/store-exchange-rate` | [update_store_exchange_rate](../../../routers/reports.py) | admin/operator | StoreExchangeRateUpdateRequest | store_id/report_month/setting |
@@ -75,9 +75,15 @@ product-line-profit已改按本地商品ID分组，不再读取产品线映射�
 
 `StoreProfitLossUpdateRequest` 接收 `store_id`、`report_month`、`manual_values`、`remarks` 和可选的 `update_scope`。默认 `all` 整体替换人工金额 JSON。`current` 和 `current_visible_remarks` 都只替换本月人工列，保留存储中的上月和本年累计值，未提交的本月人工科目清空为 `null`。金额单元 `StoreProfitLossCell` 有 `current`、`previous`、`ytd`，保存范围为允许的人工科目。月度模式下，上月按实际月记录、本年累计按各月 `current` 和 OA 月默认值推导。`all` 模式保留对显式比较金额的兼容。页面使用 `current_visible_remarks`，OA 薪资默认金额显示为输入框占位值，人工留空提交 `null`。已有报表保存时加行锁保护读取及合并。
 
-`remarks` 接受已定义的科目，去空白后最多保留 500 字符。`all` 和 `current` 完整替换备注，旧客户端提交新内容可编辑转销备注，省略对应键或传空字符串可清空。`current_visible_remarks` 替换可见科目的备注，转销备注以报表行锁内的最新存储值为准。无法识别的 `update_scope` 返回 422。字段定义见[schemas.py](../../../schemas.py)，保存实现为[update_store_profit_loss](../../../routers/reports.py)。
+`remarks` 接受已定义的科目，去空白后最多保留 500 字符。`all` 和 `current` 完整替换备注，旧客户端提交新内容可编辑转销备注，省略对应键或传空字符串可清空。`current_visible_remarks` 替换页面可编辑科目的备注，只读转销备注以报表行锁内的最新存储值为准。无法识别的 `update_scope` 返回 422。字段定义见[schemas.py](../../../schemas.py)，保存实现为[update_store_profit_loss](../../../routers/reports.py)。
 
 响应StoreProfitLossResponse含warnings数组，说明受影响期间的历史/归属异常；相关自动金额及衍生利润为null。`inventory_impairment` 取期间总计提，`inventory_writeoff` 在存货跌价净影响中抵减计提。其他响应含店铺、月份、can_edit、updated_at，以及每行 key/label/kind/is_auto/is_formula/source/value/manual_value/remark。value为最终计算金额；人工行的manual_value只含实际保存的人工覆盖，未保存时为null；自动/公式行为null。两者不能混作保存输入。没有单独的审批/结账状态，公式由后端生成。UI 展示本月与只读本年累计，只有本月人工项目可编辑；API和单店Excel仍提供三个期间。每行追加is_reserved，响应追加exchange_rates（币种/月/请求月末日/实际日期/人民币汇率/来源/状态）与fulfillment_order_counts（各期间去重履约订单数）；新字段可缺省，旧版本仍可读取。
+
+单店实时响应的 `provisional_values` 按科目键提供可确定的已归属跌价或暂算利润，使用与 `value` 相同的期间结构。待分配影响该科目且已归属金额可算时才有值，正式 `value` 仍为 `null`。09 导出保留金额的数值格式并标记「已归属」或「暂算」。
+
+跨店摘要继续返回各店正式 `values`、`total`、`ratio`。本月有待分配批次时 `unassigned_batch_count` 大于零，相关科目另有按店铺顺序排列的 `provisional_values`、待分配列 `unassigned_value` 及含该列一次的 `total_including_unassigned`、`ratio_including_unassigned`。待分配金额或已归属小计未知时，对应合计为 `null`。页面及 10 导出共用此汇总函数，范围仍为管理员可见的启用店铺及待分配批次。
+
+管理员跨店摘要的 `unassigned_batches` 列出损益核算月的待分配明细。每项含 `batch_no`、`sku`、`inventory_impairment` 和 `inventory_writeoff`，两个金额仅覆盖批次当月没有生效店铺的时段。未知金额为 `null`，已知零值可作为另一项有金额时的对照。页面和 10 导出使用同一明细。
 
 ## 导出与副作用
 

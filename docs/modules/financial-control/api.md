@@ -23,7 +23,7 @@
 | POST /versions | admin/operator | FinancialVersionRequest；已结束月份，返回版本元数据 |
 | GET /versions | 所有角色 | store_id、report_month；最近100个版本，不返回payload |
 | GET /versions/{version_id} | 所有角色 | 指定版本及冻结payload |
-| GET /versions/{version_id}/compare | 所有角色 | changed、利润行changes、当前warnings/层次 |
+| GET /versions/{version_id}/compare | 所有角色 | changed、正式金额changes、暂算金额provisional_changes、当前warnings/层次 |
 | GET /versions/{version_id}/export | 所有角色 | 从冻结payload生成xlsx；四张单店表＋说明 |
 | GET /audit | admin | store_id；该店铺最近100条审计（共享成本审计store_id为空，来源可从调整单查询） |
 

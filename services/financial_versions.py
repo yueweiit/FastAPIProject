@@ -56,8 +56,9 @@ async def collect_payload(db, user, store, report_month, *, oa_values=None, acti
         return None if value is None or any(x is None for x in parts) else value - sum(parts, Decimal(0))
     product_margin = subtract(values["product_sales_revenue"], ("product_purchase_cost", "head_logistics_cost", "inventory_other_cost"))
     platform_margin = None if product_margin is None or values["other_direct_cost"] is None else product_margin-values["other_direct_cost"]
+    profit_loss = response.model_dump(mode="json", exclude=None if response.provisional_values else {"provisional_values"})
     return json_safe({"store": {"id": store.id, "name": store.name, "platform": store.platform},
-        "report_month": report_month, "report_date": cutoff, "profit_loss": response.model_dump(mode="json"),
+        "report_month": report_month, "report_date": cutoff, "profit_loss": profit_loss,
         "inventory": inventory, "product_lines": lines, "reconciliation": reconciliation_data,
         "cost_manifest": [{"line_id": line.id, "batch_id": line.batch_id, "quantity": line.quantity,
                            "amount_cny": line.amount_cny, "adjustment_id": header.id,
@@ -166,27 +167,39 @@ async def save_version(db, user, payload, *, oa_values=None, active_store_count=
     return row
 
 
+def _profit_loss_changes(rows, before, after):
+    changes = []
+    for row in rows:
+        key = row["key"]
+        for period in ("current", "previous", "ytd"):
+            previous = before.get(key, {}).get(period)
+            latest = after.get(key, {}).get(period)
+            if previous == latest:
+                continue
+            difference = Decimal(latest) - Decimal(previous) if previous is not None and latest is not None else None
+            if difference != 0:
+                changes.append({"key": key, "label": row["label"], "period": period,
+                                "previous": previous, "current": latest, "difference": difference})
+    return changes
+
+
 async def compare_version(db, user, version, *, oa_values=None, active_store_count=None):
     store = await scoped_store(db, user, version.store_id)
     current = await collect_payload(
         db, user, store, version.report_month,
         oa_values=oa_values, active_store_count=active_store_count,
     )
-    old_rows = {row["key"]: row["value"] for row in version.payload["profit_loss"]["rows"]}
-    changes = []
-    for row in current["profit_loss"]["rows"]:
-        for period in ("current", "previous", "ytd"):
-            previous = old_rows.get(row["key"], {}).get(period)
-            latest = row["value"].get(period)
-            equal = (previous is None and latest is None) or (
-                previous is not None and latest is not None and Decimal(previous) == Decimal(latest))
-            if not equal:
-                changes.append({"key": row["key"], "label": row["label"], "period": period,
-                    "previous": previous, "current": latest,
-                    "difference": Decimal(latest)-Decimal(previous) if previous is not None and latest is not None else None})
+    before = version.payload["profit_loss"]
+    after = current["profit_loss"]
+    rows = after["rows"]
+    changes = _profit_loss_changes(rows, {row["key"]: row["value"] for row in before["rows"]},
+                                  {row["key"]: row["value"] for row in rows})
+    provisional_changes = _profit_loss_changes(rows, before.get("provisional_values", {}),
+                                                after.get("provisional_values", {}))
     fingerprint = version_source_digest(current)
     return {"version": version.version, "changed": not _version_matches(version, fingerprint),
-            "changes": changes, "warnings": current["warnings"], "profit_layers": current["profit_layers"]}
+            "changes": changes, "provisional_changes": provisional_changes,
+            "warnings": current["warnings"], "profit_layers": current["profit_layers"]}
 
 
 def version_workbook(version):
@@ -211,6 +224,8 @@ def version_workbook(version):
     workbook, cache = _build_inventory_impairment_workbook(rows, date.fromisoformat(payload["report_date"]))
     report = StoreProfitLossResponse.model_validate(payload["profit_loss"])
     values = {row.key: {period: getattr(row.value, period) for period in STORE_PROFIT_LOSS_PERIODS} for row in report.rows}
+    values["_provisional_values"] = {key: cell.model_dump(exclude_none=True)
+                                     for key, cell in report.provisional_values.items()}
     values["_warnings"] = payload["warnings"]
     values["_exchange_rates"] = report.exchange_rates
     values["_fulfillment_counts"] = report.fulfillment_order_counts

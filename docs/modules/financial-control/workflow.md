@@ -44,7 +44,7 @@
 
 财务总览、保存新版及版本比较先核对店铺权限，再结束用于读取有效店铺数的 MySQL 事务，等待 OA 只读数据后进入报表采集；同一请求的 OA 结果只读取一次。保存新版在 OA 等待结束后才获取店铺锁，并在新的 MySQL REPEATABLE READ 事务内计算、写入版本及审计。已存在且参数一致的 request_key 直接复用旧版，不依赖 OA 当时是否可用。OA 与 MySQL 之间没有共同快照；OA 更新仍可能影响后续新版本，旧 payload 不改。依据：[financial_control.py](../../../routers/financial_control.py) 的总览/版本路由、[financial_versions.py](../../../services/financial_versions.py) 的 `collect_payload`、`save_version`。
 
-版本payload持久化后不更新；当前数据比较返回利润行差异，来源变化但金额未变也标记changed。更正成本回到原金额仍因来源清单不同生成新版。导出仅读取该payload生成四张单店表和“版本及核对说明”，不取实时数据；跨店10汇总需另行核对各店所选版本，未实现跨店统一版本集。
+版本 payload 持久化后保留原始内容。比较时 `changes` 返回正式金额差异，`provisional_changes` 单列已归属跌价和暂算利润的差异。两组均按科目和期间比较，任一侧未知时差额为 `null`。来源变化但金额相同也标记 `changed`。导出读取保存的 payload 生成四张单店表和“版本及核对说明”。跨店10汇总需另行核对各店所选版本。
 
 2026-11-26起新版本的店铺损益使用内部管理净列报，策略保存于`payload.profit_loss.calculation_policy`；`version_workbook`读取该策略决定口径说明，行标签、顺序和金额始终取自保存的rows。没有策略字段的旧版本及v1/v2/v3版本保留原列报，不补算或用当前模板改名。新列报和计算规则见[报表流程](../reports/workflow.md#店铺损益及期间)，不改变相同request_key复用旧版本的行为。
 

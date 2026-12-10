@@ -399,8 +399,7 @@ class MonthlyProfitPolicyTests(unittest.IsolatedAsyncioTestCase):
                     detail = book[FINANCIAL_ATTACHMENT_SHEET]
                     summary = book[STORE_PROFIT_LOSS_SUMMARY_SHEET]
                     store_column = next(cell.column for cell in summary[1] if cell.value == report.store_name)
-                    display_rows = [row for row in report.rows if row.key != 'inventory_writeoff']
-                    for number, row in enumerate(display_rows, start=2):
+                    for number, row in enumerate(report.rows, start=2):
                         if row.key in (*manual_keys, 'net_profit'):
                             self.assertEqual(detail.cell(number, 1).value, row.label)
                             self.assertEqual(summary.cell(number, 1).value, row.label)

@@ -477,7 +477,7 @@ async function main() {
         const salesListQueries=[],salesSummaryQueries=[];
         let salesExportStatus = 200;
         let productProfitRows=[],productProfitStatus=200;const productProfitQueries=[];
-        let profitLossFixture = null, profitLossStatus = 200;
+        let profitLossFixture = null, profitLossSummaryFixture = null, profitLossStatus = 200;
         let salesRows = [];
         let calculationGate=null,calculationStatus=200,calculationMissingOrderDate=false,calculationGift=false;
         let fieldHelpStatus=200;
@@ -601,6 +601,9 @@ async function main() {
             if (url.pathname === '/reports/store-profit-loss' && profitLossFixture) {
                 if (profitLossStatus !== 200) return route.fulfill({status: profitLossStatus, contentType: 'application/json', body: JSON.stringify({detail: '损益读取失败测试'})});
                 return fulfill(profitLossFixture);
+            }
+            if (url.pathname === '/reports/store-profit-loss-summary' && profitLossSummaryFixture) {
+                return fulfill(profitLossSummaryFixture);
             }
             if (url.pathname === '/reports/product-line-profit') {
                 productProfitQueries.push(Object.fromEntries(url.searchParams));
@@ -1976,8 +1979,47 @@ async function main() {
             check(await details.isVisible(), false);
             check(await page.locator('#store-profit-loss-tbody').innerText(), '损益读取失败测试');
             profitLossStatus = 200;
+
+            // 可确定的店铺跌价和暂算利润按期间标示，汇总的待分配列只出现一次。
+            const provisionRow = {key:'inventory_impairment', label:'本期存货跌价计提', kind:'auto', is_auto:true};
+            const profitRow = {key:'net_profit', label:'三、净利润', kind:'formula', is_formula:true};
+            profitLossFixture.calculation_policy = 'order_created_fx_mxn8_net_profit_v5';
+            profitLossFixture.warnings = ['本月有 1 个批次跌价待分配'];
+            profitLossFixture.rows = [
+                {...provisionRow, value:{current:null, ytd:'125'}},
+                {key:'inventory_writeoff', label:'本期销售转销', kind:'auto', is_auto:true, value:{current:'4'}, remark:'<历史备注>'},
+                {...profitRow, value:{current:null, ytd:null}},
+            ];
+            profitLossFixture.provisional_values = {inventory_impairment:{current:'100'}, net_profit:{current:'0'}};
+            profitLossSummaryFixture = {unassigned_batch_count:1, stores:[{name:'店铺A'}, {name:'店铺B'}],
+                unassigned_batches:[{batch_no:'<历史批次>',sku:'SKU-1',inventory_impairment:390.60,inventory_writeoff:null}], rows:[
+                {...provisionRow, values:[null, null], provisional_values:[100, 50], unassigned_value:390.60,
+                    total:null, total_including_unassigned:540.60, ratio_including_unassigned:.12},
+                {...profitRow, values:[null, null], provisional_values:[0, null], unassigned_value:null,
+                    total:null, total_including_unassigned:null, ratio_including_unassigned:null},
+            ]};
+            await page.evaluate(() => loadStoreProfitLoss());
+            const body = page.locator('#store-profit-loss-tbody');
+            check(await body.locator('tr').nth(0).locator('td').nth(1).innerText(), '¥100.00 已归属');
+            check(await body.locator('tr').nth(0).locator('td').nth(2).innerText(), '¥125.00');
+            check(await body.getByText('本期销售转销',{exact:true}).count(), 1);
+            check(await body.getByText('<历史备注>',{exact:true}).count(), 1);
+            check(await body.locator('tr').nth(2).locator('td').nth(1).innerText(), '¥0.00 暂算');
+            check(await body.locator('tr').nth(2).locator('td').nth(2).innerText(), '待核对');
+            await page.locator('#profit-loss-summary-details > summary').click();
+            const storeSummary = page.locator('#profit-loss-summary');
+            await storeSummary.getByRole('columnheader', {name:'待分配跌价'}).waitFor();
+            check(await storeSummary.getByRole('columnheader', {name:'待分配跌价'}).count(), 1);
+            const summaryRows = storeSummary.locator(':scope > .table-scroll > table > tbody > tr');
+            check(await summaryRows.first().locator('td').allInnerTexts(),
+                  ['¥100.00 已归属', '¥50.00 已归属', '¥390.60', '¥540.60', '12.00%']);
+            check(await summaryRows.nth(1).locator('td').nth(3).innerText(), '待核对');
+            await storeSummary.getByText('查看待分配批次明细', {exact:true}).click();
+            const batchDetail = storeSummary.locator('.profit-loss-unassigned-details');
+            check(await batchDetail.getByRole('rowheader', {name:'<历史批次>'}).count(), 1);
+            check(await batchDetail.getByRole('cell').allInnerTexts(), ['SKU-1', '¥390.60', '待核对']);
         }
-        profitLossFixture = null;
+        profitLossFixture = null; profitLossSummaryFixture = null;
         // 保留名称的逐商品毛利；两个页面均读取商品分组，旧后端/异常/空结果可恢复。
         role='admin';
         for(const suffix of ['/','/copy']){
