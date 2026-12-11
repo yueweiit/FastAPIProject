@@ -1,4 +1,5 @@
 """店铺/月不可变结果版本；后续补录只产生新版本，不锁死业务月份。"""
+import re
 from datetime import date, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -77,22 +78,48 @@ _VERSION_ROW_LABELS = {
     ("inventory_writeoff", "  本期销售转销"): "  减：本期销售转销",
     ("credit_impairment_loss", "信用减值损失"): "减：信用减值损失",
 }
+_PENDING_IMPAIRMENT_WARNING = re.compile(
+    r"\A(?P<period_count>(?:本月|上月|本年累计)有 [0-9]+ 个批次跌价待分配。)"
+    r"跌价金额按已归属部分列示，可计算的相关利润为暂算。"
+    r"(?P<review>管理员可在各店铺损益汇总核对批次。)\Z"
+)
+
+
+def _version_warnings(warnings):
+    """摘要沿用已存版本的提示文案，保留期间和批次数。"""
+    if not isinstance(warnings, list):
+        return warnings
+    return [
+        _PENDING_IMPAIRMENT_WARNING.sub(
+            r"\g<period_count>显示已归属金额，可计算的利润标为暂算。\g<review>", warning
+        ) if isinstance(warning, str) else warning
+        for warning in warnings
+    ]
 
 
 def _version_financial_payload(payload):
     """用兼容旧版的名称和字段计算财务摘要。"""
     normalized = {}
+    warnings = payload.get("warnings")
+    canonical_warnings = _version_warnings(warnings)
+    if canonical_warnings != warnings:
+        normalized["warnings"] = canonical_warnings
     profit_loss = payload.get("profit_loss", {})
+    loss_warnings = profit_loss.get("warnings")
+    canonical_loss_warnings = _version_warnings(loss_warnings)
+    loss_warnings_changed = canonical_loss_warnings != loss_warnings
     rows = profit_loss.get("rows", [])
     canonical_rows = []
     for row in rows:
         label = _VERSION_ROW_LABELS.get((row.get("key"), row.get("label")))
         canonical_rows.append({**row, "label": label} if label is not None else row)
     labels_changed = canonical_rows != rows
-    if "evidence" in profit_loss or labels_changed:
+    if "evidence" in profit_loss or labels_changed or loss_warnings_changed:
         normalized["profit_loss"] = {key: value for key, value in profit_loss.items() if key != "evidence"}
         if labels_changed:
             normalized["profit_loss"]["rows"] = canonical_rows
+        if loss_warnings_changed:
+            normalized["profit_loss"]["warnings"] = canonical_loss_warnings
     for section in ("inventory", "product_lines"):
         rows = payload.get(section, [])
         if any("_evidence" in row for row in rows):
@@ -115,7 +142,7 @@ def _version_matches(version, fingerprint):
 
 
 async def _find_matching_legacy_version(db, versions, fingerprint):
-    # 已存摘要不能用于查找退役字段以外的同一内容，按本店本月分批读取旧快照。
+    # 旧摘要可能包含退役字段或不同展示文案，按本店本月分批核对原快照。
     ordered = versions.order_by(FinancialReportVersion.version.desc())
     query = ordered
     while snapshots := (await db.execute(query.limit(8))).scalars().all():

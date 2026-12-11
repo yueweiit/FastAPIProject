@@ -32,7 +32,7 @@ from services import financial_controls as controls
 from services.finance_config import FINANCE_TABLES
 from services.cost_layers import load_cost_layers, unit_adjustment, ensure_batch_cost_editable
 from services.financial_facts import manual_period_values
-from services.financial_versions import save_version, compare_version, version_workbook
+from services.financial_versions import save_version, compare_version, version_source_digest, version_workbook
 from tests import test_financial_facts as facts
 
 
@@ -569,6 +569,74 @@ class FinancialControlsTests(facts.FinancialFactsTests):
         labels = {row[0] for row in book["09-店铺损益表"].values}
         self.assertTrue(set(old_labels.values()).issubset(labels))
         book.close()
+
+    async def test_pending_warning_copy_change_reuses_saved_monthly_version(self):
+        month = date(2026, 9, 1)
+        self.session.add(Product(id=100, sku="VERSION-WARNING", name="待分配跌价商品",
+                                 product_type="stable", safe_stock_quantity=0))
+        self.session.flush()
+        self.session.add(InventoryBatch(id=100, product_id=100, batch_no="VERSION-WARNING", user_id=1,
+            quantity=100, remaining_quantity=100, unit_cost=10, purchase_price=10, arrived_at=datetime(2026, 9, 1)))
+        self.session.flush()
+        self.session.add(BatchImpairmentRule(batch_id=100, effective_date=month, is_explicit=True))
+        await self.db.commit()
+        options = {"oa_values": {"office": {}, "salaries": {}, "shared_admin_by_store": {}},
+                   "active_store_count": 2}
+        old_copy = "显示已归属金额，可计算的利润标为暂算。"
+        new_copy = "跌价金额按已归属部分列示，可计算的相关利润为暂算。"
+        build_warnings = reports._profit_loss_pending_warnings
+
+        with patch.object(reports, "_profit_loss_pending_warnings", side_effect=lambda pending: [
+                warning.replace(new_copy, old_copy) for warning in build_warnings(pending)]):
+            original = await save_version(self.db, self.admin, FinancialVersionRequest(
+                request_key="old-pending-warning", store_id=7, report_month=month), **options)
+        await self.db.commit()
+        saved = copy.deepcopy(original.payload)
+        saved_digest = original.source_digest
+        self.assertTrue(any(old_copy in warning for warning in saved["warnings"]))
+        self.assertTrue(any(old_copy in warning for warning in saved["profit_loss"]["warnings"]))
+
+        comparison = await compare_version(self.db, self.admin, original, **options)
+        self.assertFalse(comparison["changed"])
+        self.assertEqual(comparison["changes"], [])
+        self.assertEqual(comparison["provisional_changes"], [])
+        self.assertTrue(any(new_copy in warning for warning in comparison["warnings"]))
+
+        with patch.object(financial_control, "_prepare_profit_loss_oa_values", new=AsyncMock(
+                return_value=(options["active_store_count"], options["oa_values"]))):
+            overview = await financial_control.financial_overview(7, month, db=self.db, user=self.admin)
+        self.assertEqual(overview["source_digest"], saved_digest)
+
+        reused = await save_version(self.db, self.admin, FinancialVersionRequest(
+            request_key="new-pending-warning", store_id=7, report_month=month), **options)
+        self.assertEqual(reused.id, original.id)
+        self.assertEqual(self.session.scalar(select(func.count()).select_from(FinancialReportVersion)), 1)
+        self.session.refresh(reused)
+        self.assertEqual(reused.payload, saved)
+        self.assertEqual(reused.source_digest, saved_digest)
+
+    def test_pending_warning_digest_preserves_changes_to_period_count_and_other_warnings(self):
+        old_copy = "显示已归属金额，可计算的利润标为暂算。"
+        new_copy = "跌价金额按已归属部分列示，可计算的相关利润为暂算。"
+        current = {"warnings": reports._profit_loss_pending_warnings(
+            {period: {"batch_count": 1} for period in ("current", "previous", "ytd")})}
+        current["profit_loss"] = {"warnings": list(current["warnings"])}
+        old_warnings = [warning.replace(new_copy, old_copy) for warning in current["warnings"]]
+        saved_digest = controls.digest({"warnings": old_warnings, "profit_loss": {"warnings": old_warnings}})
+        raw_digest = controls.digest(current)
+        self.assertNotEqual(raw_digest, saved_digest)
+        self.assertEqual(version_source_digest(current, stored_digest=raw_digest), saved_digest)
+        self.assertEqual(controls.digest(current), raw_digest)
+
+        warning = current["warnings"][0]
+        for changed in (warning.replace("本月", "上月", 1), warning.replace("有 1 个", "有 2 个"),
+                        "其他批次待核对。"):
+            with self.subTest(warning=changed):
+                different = {**current, "warnings": [changed, *current["warnings"][1:]]}
+                self.assertNotEqual(version_source_digest(different), saved_digest)
+
+        unrelated = {"warnings": [f"跨店核对。{new_copy}"]}
+        self.assertEqual(version_source_digest(unrelated), controls.digest(unrelated))
 
     async def test_version_comparison_reports_provisional_changes_separately(self):
         self.session.add(Product(id=100, sku="VERSION-REVIEW", name="版本核对商品",

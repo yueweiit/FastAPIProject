@@ -126,7 +126,7 @@ class StoreImpairmentPresentationTests(unittest.IsolatedAsyncioTestCase):
         with patch("routers.reports._store_profit_loss_auto_values", new=AsyncMock(return_value=auto or example())):
             return await _store_profit_loss_response(None, SimpleNamespace(role="admin"), STORE, MONTH, None)
 
-    async def test_live_exports_show_writeoff_and_keep_calculated_profit(self):
+    async def test_live_exports_hide_writeoff_and_keep_calculated_profit(self):
         response = await self.response()
         self.assertEqual(response.calculation_policy, STORE_PROFIT_LOSS_POLICY)
         keys = [row.key for row in response.rows]
@@ -143,8 +143,9 @@ class StoreImpairmentPresentationTests(unittest.IsolatedAsyncioTestCase):
         _build_store_profit_loss_summary_sheet(book, [(STORE, values), (STORE, values)], MONTH)
         book = reload_book(book)
         detail, summary = book["09-店铺损益表"], book["10-各店铺损益汇总表"]
-        self.assertEqual(row_by_label(detail, "  本期销售转销")[4].value, "=待核对转销")
-        display_rows = response.rows
+        for sheet in (detail, summary):
+            self.assertNotIn("  本期销售转销", [row[0].value for row in sheet])
+        display_rows = [row for row in response.rows if row.key != "inventory_writeoff"]
         for number, row in enumerate(display_rows, 2):
             self.assertEqual(detail.cell(number, 1).value, row.label)
             self.assertEqual(summary.cell(number, 1).value, row.label)
@@ -155,7 +156,6 @@ class StoreImpairmentPresentationTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual(detail.cell(number, column).value, None if value is None else float(value))
         for label, expected in (("减：存货跌价净影响", 40962.30), ("  本期存货跌价计提", 44643.46),
-                                ("  本期销售转销", 3681.16),
                                 ("毛利", 17593.34), ("二、营业利润", -23368.96), ("三、净利润", -23368.96)):
             self.assertEqual(row_by_label(summary, label)[3].value, expected)
         self.assertTrue(row_by_label(summary, "二、营业利润")[1].font.bold)
@@ -184,6 +184,7 @@ class StoreImpairmentPresentationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows["inventory_writeoff"].current, D("1840.58"))
         self.assertEqual(len(response.warnings), 2)
         self.assertIn("本月有 1 个批次", response.warnings[0])
+        self.assertIn("可计算的相关利润为暂算", response.warnings[0])
 
         values = _build_store_profit_loss_values(auto, {})
         reports = [(STORE, values), (SimpleNamespace(name="店铺 B"), values)]
@@ -197,6 +198,8 @@ class StoreImpairmentPresentationTests(unittest.IsolatedAsyncioTestCase):
         _build_store_profit_loss_summary_sheet(workbook, reports, MONTH, pending)
         with_export = reload_book(workbook)
         detail, summary = with_export["09-店铺损益表"], with_export["10-各店铺损益汇总表"]
+        for sheet in (detail, summary):
+            self.assertNotIn("  本期销售转销", [row[0].value for row in sheet])
         self.assertEqual([cell.value for cell in summary[1]].count("待分配跌价"), 1)
         self.assertEqual([cell.value for cell in row_by_label(summary, "  本期存货跌价计提")[1:5]],
                          [22321.73, 22321.73, 390.60, 45034.06])

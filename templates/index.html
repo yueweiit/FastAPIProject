@@ -298,7 +298,6 @@
         @media (max-width:900px) { .reports-layout { grid-template-columns:1fr; } .reports-sidebar { position:static; display:flex; overflow-x:auto; } .reports-sidebar button { width:auto; min-width:max-content; border-left:0; border-bottom:3px solid transparent; } .reports-sidebar button.active { border-bottom-color:var(--accent); } }
         .profit-loss-updated { min-height:24px; max-width:100%; overflow-wrap:anywhere; color:var(--muted); font-size:var(--font-size-small); }
         .profit-loss-warnings { margin:10px 0; padding:10px 12px; border:1px solid #f1cf88; border-radius:6px; background:#fff8e8; color:#854d0e; font-size:var(--font-size-small); line-height:1.6; overflow-wrap:anywhere; }
-        .profit-loss-amount-status { display:inline-block; margin-inline-start:.35em; color:#854d0e; font-size:var(--font-size-small); white-space:nowrap; }
         .profit-loss-fx-details, .profit-loss-unassigned-details { margin:10px 0; color:var(--muted); font-size:var(--font-size-small); }
         .profit-loss-fx-details summary, .profit-loss-unassigned-details summary { cursor:pointer; width:fit-content; }
         .report-fx-panel { margin:12px 0; padding:16px; border:1px solid var(--line); border-radius:8px; background:var(--canvas); }
@@ -3823,9 +3822,7 @@ function formatProfitLossAmount(value, row, provisional) {
     const amount = Number(shown);
     if (!Number.isFinite(amount)) return '-';
     if (row.key === 'gross_margin') return `${(amount * 100).toFixed(2)}%`;
-    const formatted = `¥${amount.toLocaleString('zh-CN', {minimumFractionDigits: 2, maximumFractionDigits: 2})}`;
-    const status = value == null ? text(profit ? 'profitLossProvisional' : 'profitLossAttributed') : '';
-    return status ? `${formatted} <span class="profit-loss-amount-status">${escapeHtml(status)}</span>` : formatted;
+    return `¥${amount.toLocaleString('zh-CN', {minimumFractionDigits: 2, maximumFractionDigits: 2})}`;
 }
 
 async function loadStoreProfitLossStores(requestId = storeProfitLossRequestId) {
@@ -3905,7 +3902,8 @@ function renderStoreProfitLoss(report) {
     const fxDetails = document.getElementById('profit-loss-fx-details');
     fxDetails.open = false;
     fxDetails.hidden = !(report.exchange_rates || []).length;
-    tbody.innerHTML = report.rows.map(row => {
+    const displayRows = report.rows.filter(row => row.key !== 'inventory_writeoff');
+    tbody.innerHTML = displayRows.map(row => {
         const readOnlyClass = row.is_auto ? 'profit-loss-auto' : 'profit-loss-formula';
         const autoSource = (row.key === 'other_direct_cost' && window.PageInteractions?.text('profitLossOtherDirectCostHelp')) || row.source;
         const amountCells = ['current','ytd'].map(period => {
@@ -3927,11 +3925,10 @@ function renderStoreProfitLoss(report) {
             return `<td class="profit-loss-value ${readOnlyClass}" title="${escapeHtml(breakdown || title)}">${formatProfitLossAmount(value, row, provisional)}</td>`;
         }).join('');
         const remarkValue = escapeHtml(row.remark || '');
-        const remark = row.key === 'inventory_writeoff' ? `<td class="profit-loss-remark">${remarkValue}</td>`
-            : `<td class="profit-loss-remark"><input type="text" maxlength="500" data-profit-remark="${row.key}" value="${remarkValue}" ${editable ? '' : 'disabled'}></td>`;
+        const remark = `<td class="profit-loss-remark"><input type="text" maxlength="500" data-profit-remark="${row.key}" value="${remarkValue}" ${editable ? '' : 'disabled'}></td>`;
         const detail = salaryBreakdownText(report, row, 'current');
         const help = detail ? `<span data-help-tip>${escapeHtml(detail).replace(/\n/g, '<br>')}</span>` : '';
-        const label = ['inventory_impairment', 'inventory_writeoff'].includes(row.key) ? row.label.trimStart() : row.label;
+        const label = row.key === 'inventory_impairment' ? row.label.trimStart() : row.label;
         return `<tr class="${row.is_formula ? 'profit-loss-formula-row' : ''}"><td class="profit-loss-label">${escapeHtml(label)}${help}</td>${amountCells}${remark}</tr>`;
     }).join('');
     if (window.ReportExchangeRates) {
@@ -3966,7 +3963,7 @@ async function loadStoreProfitLossSummary() {
         const headings = [text('profitLossSummaryField'), ...data.stores.map(store => store.name)];
         if (hasPending) headings.push(text('profitLossUnassigned'));
         headings.push(text('profitLossSummaryTotal'), text('profitLossSummaryRatio'));
-        const rows = data.rows.map(row => {
+        const rows = data.rows.filter(row => row.key !== 'inventory_writeoff').map(row => {
             const amounts = row.values.map((amount, index) => formatProfitLossAmount(amount, row, row.provisional_values?.[index]));
             if (hasPending) amounts.push(Object.hasOwn(row, 'unassigned_value') ? formatProfitLossAmount(row.unassigned_value, row) : '');
             const combined = hasPending && Object.hasOwn(row, 'total_including_unassigned');

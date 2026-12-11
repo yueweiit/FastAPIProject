@@ -80,8 +80,8 @@ async function verifyAmountSave(browser, file) {
         const amountInput = key => page.locator(`[data-profit-key="${key}"]`);
         const button = page.locator('#profit-loss-save');
         const detail = page.locator('#store-profit-loss-tbody');
-        assert.equal(await detail.getByText('本期销售转销', {exact:true}).count(), 1);
-        assert.equal(await detail.getByText('转销原备注', {exact:true}).count(), 1);
+        assert.equal(await detail.getByText('本期销售转销', {exact:true}).count(), 0);
+        assert.equal(await detail.getByText('转销原备注', {exact:true}).count(), 0);
         assert.equal(await detail.locator('[data-profit-remark="inventory_writeoff"]').count(), 0);
         assert.equal(await detail.getByText('¥20,481.15', {exact:true}).count(), 2);
         await page.locator('#profit-loss-title .help-tip-trigger').focus();
@@ -186,8 +186,7 @@ async function verify(browser, file) {
         const summary = page.locator('#profit-loss-summary');
         await summary.getByText('¥100.00', {exact:true}).waitFor();
         assert.equal(await summary.getByText('依据').count(), 0);
-        assert.equal(await summary.getByText('本期销售转销', {exact:true}).count(), 1);
-        assert.equal(await summary.getByRole('row').filter({hasText:'本期销售转销'}).getByText('¥3.00').count(), 1);
+        assert.equal(await summary.getByText('本期销售转销', {exact:true}).count(), 0);
         assert.equal(await summary.getByRole('row').filter({hasText:'存货跌价净影响'}).getByText('¥7.00').count(), 1);
 
         await button.click();

@@ -371,7 +371,7 @@ def _build_store_profit_loss_values(
 def _profit_loss_pending_warnings(pending):
     return [
         f"{PROFIT_LOSS_PERIOD_LABELS[period]}有 {amounts['batch_count']} 个批次跌价待分配。"
-        "显示已归属金额，可计算的利润标为暂算。管理员可在各店铺损益汇总核对批次。"
+        "跌价金额按已归属部分列示，可计算的相关利润为暂算。管理员可在各店铺损益汇总核对批次。"
         for period, amounts in pending.items()
     ]
 
@@ -1197,7 +1197,7 @@ def _build_store_profit_loss_sheet(
     sheet.append(headers)
     # 固定月度版本传入归档行定义，实时附件采用当前展示行。
     if row_definitions is None:
-        row_definitions = STORE_PROFIT_LOSS_ROWS
+        row_definitions = [row for row in STORE_PROFIT_LOSS_ROWS if row[0] != "inventory_writeoff"]
     definitions = [row for row in row_definitions if row[0] in values]
     provisional_cells = []
     for key, label, _kind, _source in definitions:
@@ -1306,7 +1306,8 @@ def _build_store_profit_loss_summary_sheet(
         headers.append(PROFIT_LOSS_UNASSIGNED_LABEL)
     headers.extend(("合计", "占比"))
     sheet.append(headers)
-    rows = _store_profit_loss_summary_rows(store_reports, pending)
+    rows = [row for row in _store_profit_loss_summary_rows(store_reports, pending)
+            if row["key"] != "inventory_writeoff"]
     for row in rows:
         provisional = row.get("provisional_values", [None] * len(store_reports))
         amounts = [_excel_number(value if value is not None else fallback)
