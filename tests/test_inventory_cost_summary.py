@@ -14,7 +14,8 @@ from database import get_db
 from routers.reports import (
     INVENTORY_IMPAIRMENT_HEADERS, INVENTORY_IMPAIRMENT_SHEET,
     INVENTORY_IMPAIRMENT_SUMMARY_SHEET, _build_inventory_impairment_summary_sheet,
-    _build_inventory_impairment_workbook, _load_inventory_impairment_report_rows,
+    _build_inventory_impairment_workbook, _build_store_profit_loss_values, _load_inventory_impairment_report_rows,
+    _render_financial_attachments_export, _render_inventory_impairment_export,
     _summarize_inventory_impairment_rows, _workbook_bytes_with_formula_cache,
     inventory_impairment_report, router,
 )
@@ -189,6 +190,9 @@ class InventoryCostSummaryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_http_both_report_and_export_views(self):
         rows, _ = await self._rows()
+        shared_label = "店铺A / 店铺B（均分）"
+        rows[1].update(store_name=shared_label, impairment_store_ids=[7, 8])
+        rows[2].update(store_name="未关联店铺", store_id=None)
         async with self._client() as client:
             with patch("routers.reports._load_inventory_impairment_report_rows", new_callable=AsyncMock, return_value=rows) as load:
                 detail = await client.get("/reports/inventory-impairment?report_date=2026-09-30")
@@ -198,6 +202,7 @@ class InventoryCostSummaryTests(unittest.IsolatedAsyncioTestCase):
                 response = await client.get("/reports/inventory-impairment/summary?report_date=2026-09-30")
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.json()[0]["book_value"], 2760)
+                self.assertEqual(response.json()[0]["store_name"], f"店铺A / {shared_label} / 未关联店铺")
                 load.assert_awaited_with(None, REPORT_DATE)
                 for view, title, cell in (("batch", INVENTORY_IMPAIRMENT_SHEET, "P5"),
                                           ("sku", INVENTORY_IMPAIRMENT_SUMMARY_SHEET, "N2")):
@@ -206,6 +211,12 @@ class InventoryCostSummaryTests(unittest.IsolatedAsyncioTestCase):
                     sheet = load_workbook(BytesIO(exported.content), data_only=True).active
                     self.assertEqual(sheet.title, title)
                     self.assertEqual(sheet[cell].value, 2760)
+                    if view == "sku":
+                        self.assertEqual(sheet["A2"].value, "单店归属：店铺A\n均分归属：店铺A / 店铺B\n未关联店铺")
+                        self.assertTrue(sheet["A2"].alignment.wrap_text)
+                        self.assertEqual([sheet[key].value for key in ("D2", "E2", "F2", "L2")], [3, 350, 3800, 240])
+                    else:
+                        self.assertEqual(sheet["A3"].value, shared_label)
                     self.assertEqual(sheet.cell(sheet.max_row - 1, 1).value, "合计")
                     self.assertEqual([cell.value for cell in sheet[sheet.max_row][:2]],
                                      ["报告截止日", "2026-09-30"])
@@ -219,6 +230,15 @@ class InventoryCostSummaryTests(unittest.IsolatedAsyncioTestCase):
     async def test_financial_attachment_preserves_scope_and_sheet_order(self):
         rows, _ = await self._rows()
         for role, expected_scope in (("admin", None), ("viewer", 7)):
+            if expected_scope is None:
+                shared_display = dict(store_name="店铺A / 店铺B（均分）", impairment_store_ids=[7, 8])
+                report_rows = [rows[0], {**rows[1], **shared_display}, {**rows[2], **shared_display}]
+                expected_label = "单店归属：店铺A\n均分归属：店铺A / 店铺B"
+            else:
+                report_rows = [rows[0],
+                               {**rows[1], "impairment_store_ids": [7, 8], "impairment_allocation_applied": True},
+                               {**rows[2], "impairment_store_ids": [8], "impairment_allocation_applied": True}]
+                expected_label = "单店归属：店铺A\n均分归属：店铺A\n历史归属：店铺A"
             fake_db = SimpleNamespace(scalar=AsyncMock(return_value=None),
                 execute=AsyncMock(return_value=SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))),
                 commit=AsyncMock())
@@ -228,7 +248,7 @@ class InventoryCostSummaryTests(unittest.IsolatedAsyncioTestCase):
                      patch("routers.reports._load_profit_loss_oa_values", new_callable=AsyncMock, return_value={}), \
                      patch("routers.reports._store_profit_loss_auto_values", new_callable=AsyncMock, return_value={}), \
                      patch("routers.reports._product_line_profit_data", new_callable=AsyncMock, return_value=[]), \
-                     patch("routers.reports._load_inventory_impairment_report_rows", new_callable=AsyncMock, return_value=rows) as load:
+                     patch("routers.reports._load_inventory_impairment_report_rows", new_callable=AsyncMock, return_value=report_rows) as load:
                     response = await client.get("/reports/financial-attachments/export?report_date=2026-09-30")
                     self.assertEqual(response.status_code, 200)
                     load.assert_awaited_once_with(fake_db, REPORT_DATE, expected_scope)
@@ -237,7 +257,56 @@ class InventoryCostSummaryTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(workbook.sheetnames[-1], INVENTORY_IMPAIRMENT_SUMMARY_SHEET)
                     self.assertEqual(workbook[INVENTORY_IMPAIRMENT_SHEET]["G5"].value, 350)
                     self.assertEqual(workbook[INVENTORY_IMPAIRMENT_SHEET]["P5"].value, 2760)
-                    self.assertEqual(workbook[INVENTORY_IMPAIRMENT_SUMMARY_SHEET]["N2"].value, 2760)
+                    summary = workbook[INVENTORY_IMPAIRMENT_SUMMARY_SHEET]
+                    self.assertEqual(summary["A2"].value, expected_label)
+                    self.assertTrue(summary["A2"].alignment.wrap_text)
+                    self.assertEqual([summary[key].value for key in ("D2", "L2", "N2")], [3, 240, 2760])
+
+    async def test_scoped_attachment_keeps_shared_and_historical_store_labels(self):
+        rows, _ = await self._rows(store_id=7)
+        store = SimpleNamespace(id=7, name="店铺A", platform="tiktok_shop")
+        values = _build_store_profit_loss_values({}, {})
+        cases = (
+            ([[7, 8]] * 3, "均分归属：店铺A"),
+            ([[8]] * 3, "历史归属：店铺A"),
+            ([[7, 8], [7, 9], [8, 7]], "均分归属：店铺A（组合 1）\n均分归属：店铺A（组合 2）"),
+        )
+        for owners, expected_label in cases:
+            with self.subTest(owners=owners):
+                report_rows = [{**row, "impairment_store_ids": store_ids, "impairment_allocation_applied": True}
+                               for row, store_ids in zip(rows, owners, strict=True)]
+                exported = _render_financial_attachments_export(
+                    REPORT_DATE, REPORT_DATE.replace(day=1), store, values, {}, report_rows, [], None,
+                )
+                workbook = load_workbook(exported, data_only=True)
+                summary = workbook[INVENTORY_IMPAIRMENT_SUMMARY_SHEET]
+                self.assertEqual(summary["A2"].value, expected_label)
+                self.assertTrue(summary["A2"].alignment.wrap_text)
+                self.assertEqual([summary[cell].value for cell in ("D2", "E2", "F2", "L2", "N2")],
+                                 [3, 350, 3800, 240, 2760])
+                workbook.close()
+
+    async def test_sku_export_keeps_same_name_store_ids_separate(self):
+        rows, _ = await self._rows()
+        cases = (
+            ("店铺A / 同名店（均分）", [[7, 8], [7, 9], [8, 7]],
+             "均分归属：店铺A / 同名店（店铺 ID 7、8）\n均分归属：店铺A / 同名店（店铺 ID 7、9）"),
+            ("同名店", [[8], [9], [8]], "单店归属：同名店（店铺 ID 8）\n单店归属：同名店（店铺 ID 9）"),
+        )
+        for label, owners, expected_label in cases:
+            with self.subTest(owners=owners):
+                report_rows = [{**row, "store_name": label, "impairment_store_ids": store_ids}
+                               for row, store_ids in zip(rows, owners, strict=True)]
+                original = _summarize_inventory_impairment_rows(report_rows)[0]
+                grouped = _summarize_inventory_impairment_rows(report_rows, separate_store_groups=True)[0]
+                self.assertEqual({**grouped, "store_name": original["store_name"]}, original)
+
+                workbook = load_workbook(_render_inventory_impairment_export(report_rows, REPORT_DATE, "sku"),
+                                         data_only=True)
+                summary = workbook.active
+                self.assertEqual(summary["A2"].value, expected_label)
+                self.assertEqual([summary[cell].value for cell in ("D2", "F2", "L2", "N2")], [3, 3800, 240, 2760])
+                workbook.close()
 
 
 if __name__ == "__main__":

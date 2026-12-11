@@ -1,4 +1,4 @@
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from io import BytesIO
@@ -123,6 +123,15 @@ INVENTORY_IMPAIRMENT_SUMMARY_COLUMNS = (
     ("monthly_transfer_in_amount", "本月准备转入(元)"),
     ("monthly_transfer_out_amount", "本月准备转出(元)"),
 )
+_SHARED_IMPAIRMENT_STORE_SUFFIX = "（均分）"
+_SKU_SUMMARY_STORE_PREFIXES = {
+    "single": "单店归属：",
+    "shared": "均分归属：",
+    "historical": "历史归属：",
+    "unassigned": "",
+}
+_SKU_SUMMARY_STORE_ID_SUFFIX = "（店铺 ID {store_ids}）"
+_SKU_SUMMARY_SCOPED_GROUP_SUFFIX = "（组合 {number}）"
 
 STORE_PROFIT_LOSS_POLICY = "order_created_fx_mxn8_net_profit_v5"
 STORE_PROFIT_LOSS_IMPAIRMENT_NOTE = (
@@ -1140,7 +1149,15 @@ def _build_inventory_impairment_summary_sheet(
     _style_financial_sheet(sheet, [label for _key, label in columns], "C00000")
     quantity_keys = {"batch_count", "original_quantity", "sold_quantity", "quantity", "provision_quantity"}
     allocated_quantities = any(item.get("impairment_allocation_applied") for item in rows)
+    wrapped_stores = False
+    store_prefixes = tuple(prefix for prefix in _SKU_SUMMARY_STORE_PREFIXES.values() if prefix)
+    store_alignment = Alignment(vertical="center", wrap_text=True)
     for row in sheet.iter_rows(min_row=2):
+        store_cell = row[0]
+        label = store_cell.value
+        if isinstance(label, str) and ("\n" in label or label.startswith(store_prefixes)):
+            store_cell.alignment = store_alignment
+            wrapped_stores = True
         for column, (key, _label) in enumerate(columns, 1):
             cell = row[column - 1]
             if key in {"store_name", "sku", "product_name", "comparison_note"}:
@@ -1154,6 +1171,8 @@ def _build_inventory_impairment_summary_sheet(
     sheet.append(["报告截止日", report_date.isoformat()])
     for number in range(1, len(columns) + 1):
         sheet.column_dimensions[sheet.cell(1,number).column_letter].width = 36 if number in (3,16) else 23
+    if wrapped_stores:
+        sheet.column_dimensions["A"].width = 48
     last_column = sheet.cell(1, len(columns)).column_letter
     sheet.auto_filter.ref = f"A1:{last_column}{max(1,total_row - 1)}"
     sheet.print_title_rows = "1:1"
@@ -1959,7 +1978,9 @@ async def _load_inventory_impairment_report_rows(
         if batch.id in mismatched_cost:
             note += "；销售成本与当前批次单价不同，保留保存成本，准备按批次成本计算"
         if configured:
-            store = " / ".join(item["name"] for item in stores) + ("（均分）" if len(stores) > 1 else "")
+            store = " / ".join(item["name"] for item in stores)
+            if len(stores) > 1:
+                store += _SHARED_IMPAIRMENT_STORE_SUFFIX
             if store_id is not None:
                 names = {s["id"]: s["name"] for r in ([rule_at(batch, date.min)] + batch.allocation_rules)
                          for s in r.stores}
@@ -2077,7 +2098,52 @@ async def inventory_impairment_report(
     return result
 
 
-def _summarize_inventory_impairment_rows(rows: list[dict]) -> list[dict]:
+def _format_sku_summary_store_groups(items: list[dict]) -> str:
+    names_by_group = defaultdict(dict)
+    for item in items:
+        store_name = item["store_name"]
+        store_id = item.get("store_id")
+        selected_ids = (store_id,) if store_id is not None else ()
+        allocation_ids = tuple(sorted(set(item.get("impairment_store_ids") or ())))
+        group_ids = allocation_ids or selected_ids
+        store_scoped = item.get("impairment_allocation_applied")
+        if store_scoped and store_id not in allocation_ids:
+            # 单店报表也包含期内曾归属本店的批次，只使用本店显示名。
+            group = "historical"
+            group_ids = selected_ids
+        elif len(allocation_ids) > 1:
+            group = "shared"
+            if not store_scoped:
+                store_name = store_name.removesuffix(_SHARED_IMPAIRMENT_STORE_SUFFIX)
+        elif group_ids:
+            group = "single"
+        else:
+            group = "unassigned"
+        names_by_group[group].setdefault(group_ids, store_name)
+
+    scoped_view = any(item.get("impairment_allocation_applied") for item in items)
+    needs_scope_label = scoped_view and ("shared" in names_by_group or "historical" in names_by_group)
+    if sum(len(ownerships) for ownerships in names_by_group.values()) == 1 and not needs_scope_label:
+        return items[0]["store_name"]
+
+    lines = []
+    for group, prefix in _SKU_SUMMARY_STORE_PREFIXES.items():
+        names = names_by_group.get(group, {})
+        counts = Counter(names.values())
+        ordered_names = sorted(names.items(), key=lambda entry: (entry[1], entry[0]))
+        for number, (ids, name) in enumerate(ordered_names, 1):
+            if counts[name] > 1:
+                if scoped_view:
+                    name += _SKU_SUMMARY_SCOPED_GROUP_SUFFIX.format(number=number)
+                else:
+                    name += _SKU_SUMMARY_STORE_ID_SUFFIX.format(store_ids="、".join(map(str, ids)))
+            lines.append(f"{prefix}{name}")
+    return "\n".join(lines)
+
+
+def _summarize_inventory_impairment_rows(
+    rows: list[dict], *, separate_store_groups: bool = False,
+) -> list[dict]:
     grouped = defaultdict(list)
     for item in rows:
         grouped[item["product_id"]].append(item)
@@ -2093,7 +2159,9 @@ def _summarize_inventory_impairment_rows(rows: list[dict]) -> list[dict]:
                        "inventory_amount": item.get("inventory_amount", item["unit_cost"] * item["quantity"]),
                        "book_value": _subtract_known(item.get("inventory_amount", item["unit_cost"] * item["quantity"]), item["impairment_amount"])}
                       for item in items]
-        summary = {"store_name": " / ".join(sorted({item["store_name"] for item in items})),
+        store_name = (_format_sku_summary_store_groups(items) if separate_store_groups
+                      else " / ".join(sorted({item["store_name"] for item in items})))
+        summary = {"store_name": store_name,
                    "sku": items[0]["sku"], "product_name": items[0]["product_name"], "batch_count": len(items),
                    "impairment_allocation_applied": any(item.get("impairment_allocation_applied") for item in items)}
         for key in quantities:
@@ -2187,7 +2255,7 @@ def _render_inventory_impairment_export(report_rows, report_date, view):
     if view == "sku":
         workbook, formula_cache = Workbook(), {}
         _build_inventory_impairment_summary_sheet(
-            workbook, _summarize_inventory_impairment_rows(report_rows), report_date,
+            workbook, _summarize_inventory_impairment_rows(report_rows, separate_store_groups=True), report_date,
             use_active_sheet=True,
         )
     else:
@@ -2229,7 +2297,7 @@ def _render_financial_attachments_export(
         )
     _build_product_line_profit_sheet(workbook, product_line_rows, report_month)
     _build_inventory_impairment_summary_sheet(
-        workbook, _summarize_inventory_impairment_rows(inventory_rows), report_date,
+        workbook, _summarize_inventory_impairment_rows(inventory_rows, separate_store_groups=True), report_date,
     )
     return _workbook_bytes_with_formula_cache(workbook, formula_cache)
 
