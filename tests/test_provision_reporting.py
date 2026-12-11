@@ -108,7 +108,7 @@ class ProvisionReportingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0]["impairment_amount"], Decimal(110))
         self.assertNotIn("他店名称", str(rows))
 
-    async def test_financial_net_impairment_does_not_double_charge_profit(self):
+    async def test_financial_profit_loss_expenses_only_the_accrual(self):
         values = await _store_provision_financial_values(fixture(), 7, _month_periods(date(2026,9,1)))
         self.assertEqual(values["inventory_impairment"]["current"], Decimal(125))
         self.assertEqual(values["inventory_writeoff"]["current"], Decimal(35))
@@ -117,25 +117,27 @@ class ProvisionReportingTests(unittest.IsolatedAsyncioTestCase):
         report = _build_store_profit_loss_values(values, {})
         self.assertEqual(report["operating_cost"]["current"], Decimal(400))
         self.assertEqual(report["gross_profit"]["current"], Decimal(200))
-        self.assertEqual(report["asset_impairment_loss"]["current"], Decimal(90))
-        self.assertEqual(report["net_profit"]["current"], Decimal(110))
+        self.assertEqual(report["asset_impairment_loss"]["current"], Decimal(125))
+        self.assertEqual(report["net_profit"]["current"], Decimal(75))
 
-    async def test_cross_store_writeoff_keeps_profit_under_review(self):
+    async def test_cross_store_writeoff_leaves_known_accrual_and_profit(self):
         month = date(2026, 9, 1)
-        auto = await _store_provision_financial_values(fixture(owner=8), 7, _month_periods(month))
-        self.assertIsNone(auto["inventory_impairment"]["current"])
-        self.assertIsNone(auto["inventory_writeoff"]["current"])
-        self.assertTrue(auto["_warnings"])
-        self.assertEqual(auto["_pending_impairment"], {})
-        values = _build_store_profit_loss_values(auto, {})
-        self.assertIsNone(values["net_profit"]["current"])
-        self.assertEqual(values["gross_profit"]["current"], Decimal(0))
-        self.assertIsNone(values["asset_impairment_loss"]["current"])
+        reports = []
+        for store_id, accrual in ((7, Decimal(0)), (8, Decimal(125))):
+            auto = await _store_provision_financial_values(fixture(owner=8), store_id, _month_periods(month))
+            self.assertEqual(auto["inventory_impairment"]["current"], accrual)
+            self.assertIsNone(auto["inventory_writeoff"]["current"])
+            self.assertEqual(auto["_warnings"], [])
+            self.assertEqual(auto["_pending_impairment"], {})
+            values = _build_store_profit_loss_values(auto, {})
+            self.assertEqual(values["net_profit"]["current"], -accrual)
+            self.assertEqual(values["gross_profit"]["current"], Decimal(0))
+            self.assertEqual(values["asset_impairment_loss"]["current"], accrual)
+            reports.append((SimpleNamespace(name=f"店铺{store_id}"), values))
         workbook = Workbook()
-        _build_store_profit_loss_summary_sheet(workbook, [(SimpleNamespace(name="店铺"), values)], month)
+        _build_store_profit_loss_summary_sheet(workbook, reports, month)
         row = next(row for row in workbook.worksheets[-1] if row[0].value == "三、净利润")
-        self.assertIsNone(row[1].value)
-        self.assertIsNone(row[2].value)
+        self.assertEqual([cell.value for cell in row[1:4]], [0, -125, -125])
 
     async def test_missing_owner_keeps_known_writeoff_in_unassigned_subtotal(self):
         month = date(2026, 9, 1)
@@ -150,7 +152,7 @@ class ProvisionReportingTests(unittest.IsolatedAsyncioTestCase):
         workbook = Workbook()
         _build_store_profit_loss_summary_sheet(workbook, [(SimpleNamespace(name="店铺"), values)], month, pending)
         row = next(row for row in workbook.worksheets[-1] if row[0].value == "三、净利润")
-        self.assertEqual([cell.value for cell in row[1:4]], [0, -90, -90])
+        self.assertEqual([cell.value for cell in row[1:4]], [0, -125, -125])
 
     async def test_replay_is_cached_only_within_the_same_db_session(self):
         db = fixture()

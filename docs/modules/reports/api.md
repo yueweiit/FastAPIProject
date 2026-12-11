@@ -1,8 +1,10 @@
 # 报表 API
 
-2026-11-27：当前 `calculation_policy=order_created_fx_mxn8_net_profit_v5`。营业外收入、营业外支出、所得税费用按 `kind="manual"` 和 `is_reserved=false` 返回，默认通过 `manual_values` 保存。旧客户端省略这三个科目时保留已存值，显式提交本月 `null` 可以清空。三个期间的净利润见[报表公式](calculation-formulas.md#店铺损益全部项目)。旧固定版本按保存的策略与金额导出。
+2026-12-11现行策略为 `calculation_policy=order_created_fx_mxn8_accrual_profit_v6`。店铺损益及 09、10 实时导出的 `asset_impairment_loss` 取对应期间的 `inventory_impairment`。`inventory_writeoff` 保留供核对。仅有转销待核对时，可确定的计提及营业、净利润照常列示。旧固定版本按保存的策略与金额导出。
 
-2026-11-26：`calculation_policy=order_created_fx_mxn8_net_impairment_v4` 起采用存货跌价净列报。营业成本按原各成本科目合计，净影响按 `asset_impairment_loss=inventory_impairment-inventory_writeoff` 计算。接口提供期间总计提和正数转销。实时页面及 09、10 主表省略转销行。本月、上月和本年累计均适用，任一跌价源未知则净影响及营业、净利润为 null。已知成本和毛利可保留。详见[跌价公式](calculation-formulas.md#损益的存货跌价准备)。
+2026-11-27起，`order_created_fx_mxn8_net_profit_v5` 将营业外收入、营业外支出及所得税费用按 `kind="manual"` 和 `is_reserved=false` 返回，通过 `manual_values` 保存。旧客户端省略这三个科目时保留已存值，显式提交本月 `null` 可以清空。v6 沿用此规则。三个期间的净利润见[报表公式](calculation-formulas.md#店铺损益全部项目)。
+
+2026-11-26起，`order_created_fx_mxn8_net_impairment_v4` 和后续 v5 版本以计提减转销作为跌价净影响。相关归档按保存的数据导出。现行规则见[跌价公式](calculation-formulas.md#损益的存货跌价准备)。
 
 2026-11-24：该阶段`calculation_policy=order_created_fx_mxn8_income_only_v3`；`fulfillment_order_counts`改按交易类型为“订单”的原始订单号在同店同创建月去重，包含指定赠品/未出库订单。字段类型、权限和三个期间保持，旧固定版本不重算。指定赠品正常扣库并计实际销量，财务免商品成本和销售参考跌价；独立结算按订单创建日优先归月。以上订单/费用规则在当前策略继续沿用，完整规则见[流程](workflow.md)。
 
@@ -77,13 +79,13 @@ product-line-profit已改按本地商品ID分组，不再读取产品线映射�
 
 `remarks` 接受已定义的科目，去空白后最多保留 500 字符。`all` 和 `current` 完整替换备注，旧客户端提交新内容可编辑转销备注，省略对应键或传空字符串可清空。`current_visible_remarks` 替换页面可见科目的备注，转销备注以报表行锁内的最新存储值为准。无法识别的 `update_scope` 返回 422。字段定义见[schemas.py](../../../schemas.py)，保存实现为[update_store_profit_loss](../../../routers/reports.py)。
 
-响应StoreProfitLossResponse含warnings数组，说明受影响期间的历史/归属异常；相关自动金额及衍生利润为null。`inventory_impairment` 取期间总计提，`inventory_writeoff` 在存货跌价净影响中抵减计提。其他响应含店铺、月份、can_edit、updated_at，以及每行 key/label/kind/is_auto/is_formula/source/value/manual_value/remark。value为最终计算金额；人工行的manual_value只含实际保存的人工覆盖，未保存时为null；自动/公式行为null。两者不能混作保存输入。没有单独的审批/结账状态，公式由后端生成。UI 展示本月与只读本年累计，只有本月人工项目可编辑；API和单店Excel仍提供三个期间。每行追加is_reserved，响应追加exchange_rates（币种/月/请求月末日/实际日期/人民币汇率/来源/状态）与fulfillment_order_counts（各期间去重履约订单数）；新字段可缺省，旧版本仍可读取。
+响应StoreProfitLossResponse含warnings数组，说明受影响期间的历史/归属异常；相关自动金额及衍生利润为null。`inventory_impairment` 取期间总计提，`asset_impairment_loss` 直接取该金额。`inventory_writeoff` 供核对。其他响应含店铺、月份、can_edit、updated_at，以及每行 key/label/kind/is_auto/is_formula/source/value/manual_value/remark。value为最终计算金额；人工行的manual_value只含实际保存的人工覆盖，未保存时为null；自动/公式行为null。两者不能混作保存输入。没有单独的审批/结账状态，公式由后端生成。UI 展示本月与只读本年累计，只有本月人工项目可编辑；API和单店Excel仍提供三个期间。每行追加is_reserved，响应追加exchange_rates（币种/月/请求月末日/实际日期/人民币汇率/来源/状态）与fulfillment_order_counts（各期间去重履约订单数）；新字段可缺省，旧版本仍可读取。
 
 单店实时响应的 `provisional_values` 按科目键提供可确定的已归属跌价或暂算利润，使用与 `value` 相同的期间结构。待分配影响该科目且已归属金额可算时才有值，正式 `value` 仍为 `null`。页面在表上方提示暂算口径。09 导出使用金额格式标识「已归属」或「暂算」。
 
 跨店摘要继续返回各店正式 `values`、`total`、`ratio`。本月有待分配批次时 `unassigned_batch_count` 大于零，相关科目另有按店铺顺序排列的 `provisional_values`、待分配列 `unassigned_value` 及含该列一次的 `total_including_unassigned`、`ratio_including_unassigned`。待分配金额或已归属小计未知时，对应合计为 `null`。页面及 10 导出共用此汇总函数，范围仍为管理员可见的启用店铺及待分配批次。
 
-管理员跨店摘要的 `unassigned_batches` 列出损益核算月的待分配明细。每项含 `batch_no`、`sku`、`inventory_impairment` 和 `inventory_writeoff`，两个金额仅覆盖批次当月没有生效店铺的时段。未知金额为 `null`，已知零值可作为另一项有金额时的对照。页面和 10 导出使用同一明细。
+管理员跨店摘要的 `unassigned_batches` 列出损益核算月有待分配计提的批次。每项含 `batch_no`、`sku`、`inventory_impairment` 和 `inventory_writeoff`，金额覆盖批次当月未生效归属的时段。未知金额为 `null`。页面和 10 导出使用同一明细，转销列供核对。
 
 ## 导出与副作用
 

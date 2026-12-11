@@ -8,7 +8,8 @@ const localizedText = locale.window.PageInteractions.text;
 let checks = 0;
 const equal = (actual, expected) => { assert.equal(actual, expected); checks++; };
 const flush = () => new Promise(resolve => setImmediate(resolve));
-const currentPolicy = 'order_created_fx_mxn8_net_profit_v5';
+const currentPolicy = 'order_created_fx_mxn8_accrual_profit_v6';
+const priorNetProfitPolicy = 'order_created_fx_mxn8_net_profit_v5';
 const report = (month = '2026-09', store = 7, editable = true) => ({
     report_month: month, store_id: store, can_edit: editable, calculation_policy: currentPolicy, rows: [], warnings: [],
 });
@@ -64,6 +65,7 @@ function renderManualCell(file, manualValue, inputSource = 'manual', key = 'sala
     const context = vm.createContext({
         window: {PageInteractions: {text: key => {
             const labels={profitLossLedger:'使用明细',profitLossYtdHelp:'各月累计',profitLossReserved:'暂未接入',profitLossPolicy:'新报表口径',profitLossBackendUpdate:'后端待更新',
+                profitLossAccrualPolicy:localizedText('profitLossAccrualPolicy'),
                 profitLossNetImpairmentPolicy:localizedText('profitLossNetImpairmentPolicy'),
                 profitLossLegacyImpairmentPolicy:localizedText('profitLossLegacyImpairmentPolicy'),
                 profitLossManualNetProfitPolicy:localizedText('profitLossManualNetProfitPolicy'),
@@ -98,15 +100,16 @@ function renderManualCell(file, manualValue, inputSource = 'manual', key = 'sala
 
 async function verify(file) {
     {
-        for (const policy of [currentPolicy, 'order_created_fx_mxn8_net_impairment_v4', 'order_created_fx_mxn8_income_only_v3',
+        for (const policy of [currentPolicy, priorNetProfitPolicy, 'order_created_fx_mxn8_net_impairment_v4', 'order_created_fx_mxn8_income_only_v3',
             'month_end_fx_mxn8_compensation_v2', 'month_end_fx_mxn8_v1', 'unrecognized']) {
             const result = renderManualCell(file, null, 'manual', 'salary', 'manual', policy, null, true);
-            const netImpairment = [currentPolicy, 'order_created_fx_mxn8_net_impairment_v4'].includes(policy);
+            const netImpairment = [priorNetProfitPolicy, 'order_created_fx_mxn8_net_impairment_v4'].includes(policy);
+            equal(result.policy.includes('本表按内部管理口径扣减本期存货跌价计提'), policy === currentPolicy);
             equal(result.policy.includes('销售转销仍参与计算'), netImpairment);
-            equal(result.policy.includes('销售转销抵减营业成本'), !netImpairment && policy !== 'unrecognized');
+            equal(result.policy.includes('销售转销抵减营业成本'), !netImpairment && policy !== currentPolicy && policy !== 'unrecognized');
             equal(result.policy.includes('07-存货跌价准备明细表'), policy !== 'unrecognized');
             equal(result.policy.includes('分别保留明细'), false);
-            equal(result.policy.includes('净利润＝营业利润＋营业外收入－营业外支出－所得税费用'), policy === currentPolicy);
+            equal(result.policy.includes('净利润＝营业利润＋营业外收入－营业外支出－所得税费用'), [currentPolicy, priorNetProfitPolicy].includes(policy));
             equal(result.policy.includes('后端待更新'), policy === 'unrecognized');
             equal(result.html.includes('disabled'), policy === 'unrecognized');
         }

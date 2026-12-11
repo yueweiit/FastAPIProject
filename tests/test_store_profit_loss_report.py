@@ -65,7 +65,7 @@ class VoidedBatchProfitLossTests(unittest.IsolatedAsyncioTestCase):
         self.session.get(InventoryBatch, 20).voided_at = when
         self.session.commit()
 
-    async def test_net_impairment_query_preserves_stock_fifo_and_preparation_sources(self):
+    async def test_accrual_only_profit_loss_preserves_stock_fifo_and_preparation_sources(self):
         batch = self.session.get(InventoryBatch, 20)
         sale = self.session.get(Sale, 30)
         detail = self.session.get(SaleCostDetail, 40)
@@ -87,10 +87,9 @@ class VoidedBatchProfitLossTests(unittest.IsolatedAsyncioTestCase):
             accrual, writeoff = auto["inventory_impairment"][period], auto["inventory_writeoff"][period]
             self.assertEqual(getattr(rows["inventory_impairment"], period), accrual)
             self.assertEqual(getattr(rows["inventory_writeoff"], period), writeoff)
-            self.assertEqual(getattr(rows["asset_impairment_loss"], period), accrual - writeoff)
-            old_profit = (getattr(rows["operating_revenue"], period)
-                          - (getattr(rows["operating_cost"], period) - writeoff) - accrual)
-            self.assertEqual(getattr(rows["net_profit"], period), old_profit)
+            self.assertEqual(getattr(rows["asset_impairment_loss"], period), accrual)
+            expected_profit = getattr(rows["gross_profit"], period) - accrual
+            self.assertEqual(getattr(rows["net_profit"], period), expected_profit)
         db.commit.assert_not_awaited()
         self.assertFalse(self.session.dirty or self.session.new or self.session.deleted)
         self.session.expire_all()

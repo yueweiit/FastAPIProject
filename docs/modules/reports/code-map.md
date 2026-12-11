@@ -1,6 +1,6 @@
 # 报表模块代码映射
 
-店铺跌价净列报：`routers/reports.py`的`STORE_PROFIT_LOSS_ROWS/STORE_PROFIT_LOSS_POLICY`统一页面、09和10的行标签与策略，`_build_store_profit_loss_values`将期间计提减销售转销；源金额仍由`_store_provision_financial_values`读取原回放。`services/financial_versions.py:version_workbook`使用保存的行定义、金额和策略，旧版本不重算。回归见[test_store_impairment_presentation.py](../../../tests/test_store_impairment_presentation.py)、[test_store_profit_loss_report.py](../../../tests/test_store_profit_loss_report.py)、[test_provision_reporting.py](../../../tests/test_provision_reporting.py)及[两份页面检查](../../../tests/profit_loss_page_checks.cjs)。
+`routers/reports.py` 的 `STORE_PROFIT_LOSS_ROWS` 和 `STORE_PROFIT_LOSS_POLICY` 统一店铺页面、09 和 10 的行标签与策略。`_build_store_profit_loss_values` 取期间计提作为跌价净影响，`_store_provision_financial_values` 从批次回放取得计提和转销。`services/financial_versions.py:version_workbook` 按保存的行定义及金额导出。回归见[test_store_impairment_presentation.py](../../../tests/test_store_impairment_presentation.py)、[test_store_profit_loss_report.py](../../../tests/test_store_profit_loss_report.py)、[test_provision_reporting.py](../../../tests/test_provision_reporting.py)及[两份页面检查](../../../tests/profit_loss_page_checks.cjs)。
 
 待分配跌价由 `_load_store_provision_context` 复用请求内回放，按生效店铺计算各批待分配部分。`_build_store_profit_loss_values` 追加已归属及暂算值，`_store_profit_loss_summary_rows` 合并管理员可见的待分配列。跨店页面和 10 Excel 复用核算月的批次明细，前端标签与金额状态集中在 `static/page-interactions.js`。回归覆盖[历史无关联批次和月中更正](../../../tests/test_batch_store_allocations.py)、[Excel 及月度版本](../../../tests/test_store_impairment_presentation.py)和[两份页面真实 DOM](../../../tests/inventory_workspace_browser_checks.cjs)。
 

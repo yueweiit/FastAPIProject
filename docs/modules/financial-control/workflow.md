@@ -48,7 +48,7 @@
 
 版本 payload 持久化后保留原始内容。比较时 `changes` 返回正式金额差异，`provisional_changes` 单列已归属跌价和暂算利润的差异。两组均按科目和期间比较，任一侧未知时差额为 `null`。来源变化但金额相同也标记 `changed`。导出读取保存的 payload 生成四张单店表和“版本及核对说明”。跨店10汇总需另行核对各店所选版本。
 
-2026-11-26起新版本的店铺损益使用内部管理净列报，策略保存于`payload.profit_loss.calculation_policy`；`version_workbook`读取该策略决定口径说明，行标签、顺序和金额始终取自保存的rows。没有策略字段的旧版本及v1/v2/v3版本保留原列报，不补算或用当前模板改名。新列报和计算规则见[报表流程](../reports/workflow.md#店铺损益及期间)，不改变相同request_key复用旧版本的行为。
+损益策略保存于 `payload.profit_loss.calculation_policy`。v4、v5 版本保存计提减转销后的净影响，v6 版本保存按本期总计提扣减的金额。`version_workbook` 从归档 `rows` 取得行标签、顺序和金额，旧版本及没有策略字段的版本均按各自快照导出。相同 `request_key` 继续复用原版本。现行计算规则见[报表流程](../reports/workflow.md#店铺损益及期间)。
 
 商品成本后余额、平台费用后余额用于经营核对，店铺毛利/净利以该版本损益口径为准，正式财务列报另行核对。needs_review保存了未解决事项，不能当作无警示的confirmed。内部AccountingPeriod自动快照继续保留，与人工保存的FinancialReportVersion用途不同。
 

@@ -133,10 +133,9 @@ _SKU_SUMMARY_STORE_PREFIXES = {
 _SKU_SUMMARY_STORE_ID_SUFFIX = "（店铺 ID {store_ids}）"
 _SKU_SUMMARY_SCOPED_GROUP_SUFFIX = "（组合 {number}）"
 
-STORE_PROFIT_LOSS_POLICY = "order_created_fx_mxn8_net_profit_v5"
+STORE_PROFIT_LOSS_POLICY = "order_created_fx_mxn8_accrual_profit_v6"
 STORE_PROFIT_LOSS_IMPAIRMENT_NOTE = (
-    "内部管理口径：存货跌价净影响＝本期计提－本期销售转销；销售转销不再抵减营业成本。"
-    "净影响可为负数，不等同期末准备余额；仅调整列报，营业利润不变。"
+    "本表按内部管理口径扣减本期存货跌价计提。销售转销明细可在07存货跌价准备明细表核对。"
 )
 
 STORE_PROFIT_LOSS_ROWS = (
@@ -171,7 +170,7 @@ STORE_PROFIT_LOSS_ROWS = (
     ("finance_expenses", "减：财务费用", "manual", None),
     ("asset_impairment_loss", "减：存货跌价净影响", "formula", STORE_PROFIT_LOSS_IMPAIRMENT_NOTE),
     ("inventory_impairment", "  本期存货跌价计提", "auto", "期间每天实际持有库存的新增准备，含期间已售商品售出前增提"),
-    ("inventory_writeoff", "  本期销售转销", "auto", "已售商品对应已形成准备，按正数列示并抵减本期跌价计提；可包含以前期间准备，不修改保存的FIFO成本"),
+    ("inventory_writeoff", "  本期销售转销", "auto", "已售商品对应的跌价准备，供存货跌价准备核对"),
     ("credit_impairment_loss", "信用减值损失", "manual", None),
     ("operating_profit", "二、营业利润", "formula", None),
     ("non_operating_income", "加：营业外收入", "manual", None),
@@ -272,6 +271,24 @@ def _blank_profit_loss_cells() -> dict[str, dict[str, Decimal | None]]:
     }
 
 
+def _pending_provision_totals(batches):
+    return {
+        "batch_count": len(batches),
+        "batches": batches,
+        **{key: _sum_known(batch[key] for batch in batches) for key in PROFIT_LOSS_PROVISION_KEYS},
+        "affected_keys": tuple(key for key in PROFIT_LOSS_PROVISION_KEYS if any(batch[key] != 0 for batch in batches)),
+    }
+
+
+def _profit_loss_pending_accruals(pending):
+    result = {}
+    for period, amounts in pending.items():
+        batches = [batch for batch in amounts["batches"] if batch["inventory_impairment"] != 0]
+        if batches:
+            result[period] = _pending_provision_totals(batches)
+    return result
+
+
 def _build_store_profit_loss_values(
     auto_values: dict[str, dict[str, Decimal]],
     manual_values: dict,
@@ -320,9 +337,7 @@ def _build_store_profit_loss_values(
             Decimal("0"),
         )
         values["admin_expenses"][period] = get("rent_utilities") + get("shared_admin")
-        values["asset_impairment_loss"][period] = _subtract_known(
-            values["inventory_impairment"][period], values["inventory_writeoff"][period],
-        )
+        values["asset_impairment_loss"][period] = values["inventory_impairment"][period]
         values["operating_profit"][period] = (
             get("gross_profit")
             - get("tax_surcharge")
@@ -360,15 +375,18 @@ def _build_store_profit_loss_values(
                 - get("non_operating_expense") - get("income_tax_expense")
             )
     pending = auto_values.get("_pending_impairment", {})
+    accrual_pending = _profit_loss_pending_accruals(pending)
     provisional = defaultdict(dict)
     for period, amounts in pending.items():
-        affected = (*amounts["affected_keys"], "asset_impairment_loss", *PROFIT_LOSS_PROFIT_KEYS)
+        affected = ("inventory_writeoff",) if "inventory_writeoff" in amounts["affected_keys"] else ()
+        if period in accrual_pending:
+            affected += ("inventory_impairment", "asset_impairment_loss", *PROFIT_LOSS_PROFIT_KEYS)
         for key in affected:
             if values[key][period] is not None:
                 provisional[key][period] = values[key][period]
             values[key][period] = None
     values["_provisional_values"] = dict(provisional)
-    values["_pending_impairment"] = pending
+    values["_pending_impairment"] = accrual_pending
     values["_warnings"] = [*auto_values.get("_warnings", []), *manual_values.get("_warnings", [])]
     values["_exchange_rates"] = auto_values.get("_exchange_rates", [])
     values["_fulfillment_counts"] = auto_values.get("_fulfillment_counts", {})
@@ -809,14 +827,14 @@ async def get_profit_loss_summary(
     count, oa_values = await _prepare_profit_loss_oa_values(db, report_month, True)
     store_reports = await _load_active_store_profit_loss_values(db, report_month, count, oa_values)
     _, _, pending_periods = await _load_store_provision_context(db, _month_periods(report_month))
-    pending = pending_periods.get("current")
+    pending = _profit_loss_pending_accruals(pending_periods).get("current")
     return jsonable_encoder({
         "report_month": report_month.strftime("%Y-%m"),
         "stores": [{"id": store.id, "name": store.name, "warnings": values.get("_warnings", [])}
                    for store, values in store_reports],
         "unassigned_batch_count": pending["batch_count"] if pending else 0,
         "unassigned_batches": pending["batches"] if pending else [],
-        "rows": _store_profit_loss_summary_rows(store_reports, pending),
+        "rows": _store_profit_loss_summary_rows(store_reports, pending_periods.get("current")),
     }, custom_encoder={Decimal: str})
 
 
@@ -1281,11 +1299,11 @@ def _store_profit_loss_summary_rows(store_reports, pending=None):
     revenue_total = _sum_known(values["operating_revenue"].get("current") for _store, values in store_reports)
     pending_amounts = {}
     if pending:
-        accrued, written_off = (pending[key] for key in PROFIT_LOSS_PROVISION_KEYS)
-        net = _subtract_known(accrued, written_off)
-        pending_amounts = {"inventory_impairment": accrued, "inventory_writeoff": written_off,
-                           "asset_impairment_loss": net,
-                           **dict.fromkeys(PROFIT_LOSS_PROFIT_KEYS, None if net is None else -net)}
+        pending_amounts["inventory_writeoff"] = pending["inventory_writeoff"]
+        if "inventory_impairment" in pending["affected_keys"]:
+            accrued = pending["inventory_impairment"]
+            pending_amounts.update(inventory_impairment=accrued, asset_impairment_loss=accrued)
+            pending_amounts.update(dict.fromkeys(PROFIT_LOSS_PROFIT_KEYS, None if accrued is None else -accrued))
     for key, label, _kind, _source in STORE_PROFIT_LOSS_ROWS:
         store_values = [
             (values[key].get("current") if key in STORE_PROFIT_LOSS_AUTO_KEYS | STORE_PROFIT_LOSS_FORMULA_KEYS
@@ -1875,13 +1893,7 @@ async def _load_store_provision_context(db, periods):
                 details.append({"batch_no": batch.batch_no, "sku": sku,
                                 "inventory_impairment": accrued, "inventory_writeoff": written_off})
         if details:
-            pending[period] = {
-                "batch_count": len(details),
-                "batches": details,
-                **{key: _sum_known(row[key] for row in details) for key in PROFIT_LOSS_PROVISION_KEYS},
-                "affected_keys": tuple(key for key in PROFIT_LOSS_PROVISION_KEYS
-                                       if any(row[key] != 0 for row in details)),
-            }
+            pending[period] = _pending_provision_totals(details)
     if isinstance(cache, dict):
         cache[cache_key] = pending
     return batch_rows, replay, pending
@@ -1921,13 +1933,13 @@ async def _store_provision_financial_values(db, store_id: int, periods: dict) ->
             replay, batch, store_id, start, end, writeoff=True, separate_unassigned=True,
         ) for batch, *_ in batch_rows if batch.impairment_stores or batch.allocation_rules)
         transferred = _sum_known(transfers)
-        if ambiguous or transferred is None:
-            accrued = transferred = None
+        if ambiguous:
+            transferred = None
         result["inventory_impairment"][period] = accrued
         result["inventory_writeoff"][period] = transferred
-        if accrued is None or transferred is None:
+        if accrued is None:
             label = PROFIT_LOSS_PERIOD_LABELS[period]
-            result["_warnings"].append(f"{label}存在历史流水异常或跨店/缺失店铺归属，跌价相关金额及受影响利润待核对，未以0代替。")
+            result["_warnings"].append(f"{label}的存货跌价计提及受影响利润待核对，未以0代替。")
     return result
 
 

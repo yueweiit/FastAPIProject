@@ -124,6 +124,7 @@
         profitLossLastSaved: '上次保存 {time}',
         profitLossPeriodCurrent: '本月', profitLossPeriodPrevious: '上月', profitLossPeriodYtd: '本年累计',
         profitLossPeriodSeparator: '、',
+        profitLossAccrualPolicy: '本表按内部管理口径扣减本期存货跌价计提。销售转销明细可在「07-存货跌价准备明细表」核对。',
         profitLossNetImpairmentPolicy: '本表采用内部管理口径。存货跌价净影响＝本期计提－本期销售转销。销售转销仍参与计算，明细可在「07-存货跌价准备明细表」核对。营业成本按各成本科目合计，净影响可为负数。',
         profitLossLegacyImpairmentPolicy: '本页采用旧列报口径。销售转销抵减营业成本，存货跌价列示本期计提。销售转销明细可在「07-存货跌价准备明细表」核对。',
         profitLossBackendUpdate: '当前后端报表口径未识别，请更新并重启后端后再核对或保存。本页暂展示返回结果，不能作为新口径金额。',

@@ -2090,7 +2090,7 @@ async function main() {
             // 金额旁省略状态小字，暂算说明集中展示，跨店汇总继续提供待分配明细。
             const provisionRow = {key:'inventory_impairment', label:'本期存货跌价计提', kind:'auto', is_auto:true};
             const profitRow = {key:'net_profit', label:'三、净利润', kind:'formula', is_formula:true};
-            profitLossFixture.calculation_policy = 'order_created_fx_mxn8_net_profit_v5';
+            profitLossFixture.calculation_policy = 'order_created_fx_mxn8_accrual_profit_v6';
             const pendingWarning = '本月有 1 个批次跌价待分配。跌价金额按已归属部分列示，可计算的相关利润为暂算。';
             profitLossFixture.warnings = [pendingWarning];
             profitLossFixture.rows = [

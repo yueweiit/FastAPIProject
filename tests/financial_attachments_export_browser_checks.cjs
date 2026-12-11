@@ -55,16 +55,18 @@ async function verifyAmountSave(browser, file) {
             window.savedAmounts = amounts;
             const report = () => ({
                 store_id: 7, store_name: '测试店铺', can_edit: true, report_month: '2026-10', period_label: '2026年10月',
-                calculation_policy: 'order_created_fx_mxn8_net_profit_v5', warnings: [],
+                calculation_policy: 'order_created_fx_mxn8_accrual_profit_v6', warnings: [],
                 rows: [
                     ...Object.entries(savedAmounts).map(([key, current]) => ({
                         key, label: key, kind: 'manual', input_source: 'manual',
                         manual_value: {current}, value: {current, ytd: current},
                     })),
                     {key: 'inventory_writeoff', label: '  本期销售转销', kind: 'auto', is_auto: true,
-                        value: {current: '1840.58', ytd: '1840.58'}, remark: '转销原备注'},
+                        value: {current: '3535.79', ytd: '8654.58'}, remark: '转销原备注'},
+                    {key: 'inventory_impairment', label: '  本期存货跌价计提', kind: 'auto', is_auto: true,
+                        value: {current: '30438.87', ytd: '78102.39'}},
                     {key: 'asset_impairment_loss', label: '减：存货跌价净影响', kind: 'formula', is_formula: true,
-                        value: {current: '20481.15', ytd: '20481.15'}},
+                        value: {current: '30438.87', ytd: '78102.39'}},
                 ],
             });
             window.fetch = async (url, options) => {
@@ -83,12 +85,17 @@ async function verifyAmountSave(browser, file) {
         assert.equal(await detail.getByText('本期销售转销', {exact:true}).count(), 0);
         assert.equal(await detail.getByText('转销原备注', {exact:true}).count(), 0);
         assert.equal(await detail.locator('[data-profit-remark="inventory_writeoff"]').count(), 0);
-        assert.equal(await detail.getByText('¥20,481.15', {exact:true}).count(), 2);
+        for (const label of ['本期存货跌价计提', '存货跌价净影响']) {
+            const row = detail.getByRole('row').filter({hasText:label});
+            assert.equal(await row.getByText('¥30,438.87', {exact:true}).count(), 1);
+            assert.equal(await row.getByText('¥78,102.39', {exact:true}).count(), 1);
+        }
         await page.locator('#profit-loss-title .help-tip-trigger').focus();
         const policyHelp = page.locator('#profit-loss-policy');
         await policyHelp.waitFor({state:'visible'});
         const policy = await policyHelp.innerText();
-        assert.match(policy, /销售转销仍参与计算，明细可在「07-存货跌价准备明细表」核对/);
+        assert.match(policy, /本表按内部管理口径扣减本期存货跌价计提/);
+        assert.match(policy, /销售转销明细可在「07-存货跌价准备明细表」核对/);
         assert.doesNotMatch(policy, /分别保留明细/);
         await page.keyboard.press('Escape');
         for (const [key, incomplete] of [
@@ -177,6 +184,7 @@ async function verify(browser, file) {
                 return {stores:[{name:'甲店', warnings:[]}, {name:'乙店', warnings:[]}], rows:[
                     {key:'operating_revenue', label:'营业收入', values:['80', '20'], total:'100', ratio:'1'},
                     {key:'inventory_writeoff', label:'  本期销售转销', values:['1', '2'], total:'3', ratio:'.03'},
+                    {key:'inventory_impairment', label:'  本期存货跌价计提', values:['3', '4'], total:'7', ratio:'.07'},
                     {key:'asset_impairment_loss', label:'减：存货跌价净影响', values:['3', '4'], total:'7', ratio:'.07'},
                 ]};
             };

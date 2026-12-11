@@ -3757,7 +3757,8 @@ function profitLossSelectionMatches(report) {
 
 function profitLossPolicyReady(report) {
     return ['month_end_fx_mxn8_v1', 'month_end_fx_mxn8_compensation_v2', 'order_created_fx_mxn8_income_only_v3',
-        'order_created_fx_mxn8_net_impairment_v4', 'order_created_fx_mxn8_net_profit_v5'].includes(report?.calculation_policy);
+        'order_created_fx_mxn8_net_impairment_v4', 'order_created_fx_mxn8_net_profit_v5',
+        'order_created_fx_mxn8_accrual_profit_v6'].includes(report?.calculation_policy);
 }
 
 function updateProfitLossSaveState() {
@@ -3870,9 +3871,13 @@ function renderStoreProfitLoss(report) {
         const ready = profitLossPolicyReady(report);
         policy.textContent = window.PageInteractions?.text(ready ? 'profitLossPolicy' : 'profitLossBackendUpdate') || '';
         if (ready) {
-            const hasNetProfitInputs = report.calculation_policy === 'order_created_fx_mxn8_net_profit_v5';
-            const impairmentKey = hasNetProfitInputs || report.calculation_policy === 'order_created_fx_mxn8_net_impairment_v4'
-                ? 'profitLossNetImpairmentPolicy' : 'profitLossLegacyImpairmentPolicy';
+            const accrualOnly = report.calculation_policy === 'order_created_fx_mxn8_accrual_profit_v6';
+            const hasNetProfitInputs = accrualOnly || report.calculation_policy === 'order_created_fx_mxn8_net_profit_v5';
+            let impairmentKey = 'profitLossLegacyImpairmentPolicy';
+            if (accrualOnly) impairmentKey = 'profitLossAccrualPolicy';
+            else if (hasNetProfitInputs || report.calculation_policy === 'order_created_fx_mxn8_net_impairment_v4') {
+                impairmentKey = 'profitLossNetImpairmentPolicy';
+            }
             const netProfitKey = hasNetProfitInputs ? 'profitLossManualNetProfitPolicy' : 'profitLossLegacyNetProfitPolicy';
             for (const key of [impairmentKey, netProfitKey]) {
                 policy.textContent += '\n' + (window.PageInteractions?.text(key) || '');
