@@ -149,7 +149,7 @@ def _quantity_value(value, allow_negative: bool = False) -> int:
 
 def _order_settlement_only_reason(row: dict, net_sales: Decimal, settlement_total: Decimal,
                                   *, non_inventory: bool = False) -> str | None:
-    """商品净额为零时，区分货品交易与退款/纯金额调整；缺少货品依据时不猜测。"""
+    """根据来源金额识别商品退款及其他仅结算调整。"""
     def amount(name):
         value = _decimal_value(row.get(name))
         if not value.is_finite():
@@ -160,10 +160,19 @@ def _order_settlement_only_reason(row: dict, net_sales: Decimal, settlement_tota
         raise ValueError("金额不是有效数字，请核对净商品销售额及结算总金额")
     if non_inventory:
         return NON_INVENTORY
-    if net_sales != 0:
+    if net_sales > 0:
         return None
-    if amount("商品退款") < 0:
+    try:
+        refund = amount("商品退款")
+    except ValueError:
+        # 负净额原本就只入账，缺少可用的退款依据时沿用该处理。
+        if net_sales < 0:
+            return None
+        raise
+    if refund < 0:
         return "goods_refund"
+    if net_sales < 0:
+        return None
     goods_fields = ("商品原价小计", "商家资助的折扣", "商品退款")
     if any(name not in row or _text_value(row[name]) in {"", "/", "-", "—"} for name in goods_fields):
         return None
@@ -1066,7 +1075,8 @@ async def _import_sales_file(file, db, user, store_id, progress=None, *, preview
                     income_only = is_income_only_order(import_store, row.get("订单ID/调整单ID"), row.get("SKU ID"), order_created_at)
                     settlement_only_reason = _order_settlement_only_reason(row, net_product_sales, settlement_total,
                         non_inventory=not income_only and (import_store.id, _text_value(row.get("SKU ID"))) in non_stock_skus)
-                    if settlement_only_reason:
+                    # 负净额普通订单仍在原有的日期与来源校验后转为仅结算。
+                    if settlement_only_reason and (net_product_sales >= 0 or settlement_only_reason == NON_INVENTORY):
                         is_inventory_sale = False
             except ValueError as exc:
                 errors.append(SalesImportError(row=row_number, message=str(exc), identifier=identifier))

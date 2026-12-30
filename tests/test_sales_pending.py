@@ -8,10 +8,12 @@ from decimal import Decimal
 from unittest.mock import patch
 
 from openpyxl import load_workbook
-from sqlalchemy import delete, event, select
+from sqlalchemy import delete, event, select, text
 
+from migrate import PENDING_MAPPING_REPAIR_SQL
 from models import InventoryBatch, Product, Sale, SaleCostDetail, SalesImportBatch, SettlementEntry, SettlementEntryAllocation, SettlementClassification
 from routers.sales import _order_no
+from services.financial_facts import SETTLEMENT_ONLY_KEY
 from tests import test_sales_import_store as fixtures
 from tests import test_sales_name_import as names
 
@@ -230,6 +232,66 @@ class PendingSalesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((response.json()["confirmed_rows"], response.json()["sales_created"]), (1, 0))
         self.assertEqual(len(self.entries()), 1)
         self.assertEqual(self.session.get(InventoryBatch, 1).remaining_quantity, 10)
+
+    async def test_negative_order_refund_keeps_confirmation_across_startup_repair(self):
+        self.session.add(Product(id=2, sku="PART", name="配件"))
+        self.session.commit()
+        imported = await self.upload([
+            {"order": "REFUND", "name": "商品+配件", "quantity": 1, "net": -257, "total": "-386.40",
+             "商品原价小计": 0, "商品退款": -257},
+            {"order": "SHORT", "name": "商品", "quantity": 11, "net": 100, "total": 90},
+        ], extra_headers=("商品原价小计", "商品退款"))
+        self.assertEqual(imported.status_code, 200, imported.text)
+        self.assertEqual((imported.json()["sales_created"], imported.json()["pending_confirmation"]), (0, 1))
+        refund, shortage = self.entries()
+        self.assertIsNone(refund.product_id)
+        self.assertEqual(refund.raw_data[SETTLEMENT_ONLY_KEY], "goods_refund")
+        original_source = (refund.id, refund.source_key, refund.net_product_sales, refund.settlement_total)
+        shortage_reason = shortage.mapping_error
+        self.assertIn("库存不足", shortage_reason)
+
+        # SQLite 的 JSON_EXTRACT 已返回解引号的标量，适配 MySQL 的更新别名语法。
+        connection = self.session.connection().connection.driver_connection
+        connection.create_function("JSON_UNQUOTE", 1, lambda value: value)
+        repair = text(PENDING_MAPPING_REPAIR_SQL.replace("UPDATE settlement_entries se", "UPDATE settlement_entries AS se")
+                      .replace("SET se.mapping_status", "SET mapping_status"))
+        refund.raw_data = {key: value for key, value in refund.raw_data.items() if key != SETTLEMENT_ONLY_KEY}
+        self.session.flush()
+        self.assertEqual(self.session.execute(repair).rowcount, 1)
+        self.session.commit()
+        self.session.refresh(refund)
+        self.assertEqual(refund.mapping_status, "pending_confirmation")
+
+        summary_url = "/sales/monthly-summary?month=2026-09&store_id=7"
+        before = (await self.request("GET", summary_url)).json()[0]
+        self.assertEqual(before["settlement_event_count"], 1)
+        self.assertEqual(Decimal(before["sales_revenue_cny"]), Decimal("-257"))
+
+        payload = {"entry_ids": [refund.id]}
+        preview = await self.request("POST", "/sales/pending-confirmations/preview", json=payload)
+        self.assertEqual(preview.status_code, 200, preview.text)
+        plan = preview.json()
+        self.assertEqual([row["status"] for row in plan["rows"]], ["settlement"])
+        self.assertEqual(sum(part["deduct_quantity"] for part in plan["rows"][0]["components"]), 0)
+        self.assertNotIn(SETTLEMENT_ONLY_KEY, refund.raw_data)
+        confirmed = await self.retry(**payload, preview_token=plan["preview_token"])
+        self.assertEqual(confirmed.status_code, 200, confirmed.text)
+        self.assertEqual((confirmed.json()["confirmed_rows"], confirmed.json()["sales_created"]), (1, 0))
+
+        self.assertEqual(self.session.execute(repair).rowcount, 0)
+        self.session.commit()
+        self.session.refresh(refund)
+        self.assertEqual(refund.mapping_status, "confirmed")
+        self.assertEqual(refund.raw_data[SETTLEMENT_ONLY_KEY], "goods_refund")
+        self.assertIsNone(refund.sale_id)
+        self.assertEqual((refund.id, refund.source_key, refund.net_product_sales, refund.settlement_total), original_source)
+        self.assertEqual((await self.retry(**payload)).json()["skipped_rows"], 1)
+        self.assertEqual((shortage.mapping_status, shortage.mapping_error), ("pending_confirmation", shortage_reason))
+        self.assertEqual(len(self.entries()), 2)
+        self.assertEqual(self.session.get(InventoryBatch, 1).remaining_quantity, 10)
+        self.assertFalse(self.session.scalars(select(Sale)).all())
+        self.assertFalse(self.session.scalars(select(SaleCostDetail)).all())
+        self.assertEqual((await self.request("GET", summary_url)).json(), [before])
 
     async def test_filtered_export_is_readonly_and_text_safe(self):
         await self.upload([{"name": "未识别"}]); entry = self.entries()[0]

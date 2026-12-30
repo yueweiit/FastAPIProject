@@ -49,9 +49,11 @@ class NameParserTests(unittest.TestCase):
         fee={'商品原价小计':0,'商家资助的折扣':0,'商品退款':0,'净运费':20}
         self.assertEqual(_order_settlement_only_reason(fee,D(0),D(20)),'shipping_adjustment')
         self.assertEqual(_order_settlement_only_reason({'商品退款':-100},D(0),D(0)),'goods_refund')
+        self.assertEqual(_order_settlement_only_reason({'商品退款':-257},D(-257),D('-386.40')),'goods_refund')
         self.assertEqual(_order_settlement_only_reason({**fee,'净运费':0},D(0),D(-5)),'amount_adjustment')
         for row,net,total in (({},D(0),D(-20)),({**fee,'商品原价小计':100,'商家资助的折扣':-100},D(0),D(20)),
-                              (fee,D(100),D(20)),({**fee,'商品原价小计':''},D(0),D(20)),
+                              ({'商品退款':-20},D(100),D(20)),({},D(-10),D(-20)),
+                              ({'商品退款':'NaN'},D(-10),D(-20)),({**fee,'商品原价小计':''},D(0),D(20)),
                               ({**fee,'净运费':0},D(0),D(0))):
             self.assertIsNone(_order_settlement_only_reason(row,net,total))
         for field in ('商品退款','商品原价小计','净运费'):
