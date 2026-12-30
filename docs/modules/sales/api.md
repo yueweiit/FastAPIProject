@@ -99,6 +99,8 @@ SaleCreate：product_id、order_no、quantity>0；store_id 可在模型层为空
 
 GET 列表及 monthly-summary 支持 product_id、keyword≤255、month=YYYY-MM；列表还支持 page/page_size。monthly-summary 按全部筛选结果汇总，不只是当前页，返回数量、人民币收入/成本/费用/毛利、fx_missing_count及新增settlement_event_count。未关联出库的退款/调整/赔付事件纳入金额，不增加销售单数或数量；同事件只计一次。
 
+`monthly-summary` 的 `sales_revenue_mxn` 为可空 Decimal，沿用人民币收入列的业务日期、筛选、收入归集和组件份额，只累计来源币种为 MXN 的原币金额。缺失汇率时原币仍可核对，月内没有 MXN 来源金额时返回 null。
+
 SaleResponse 包含原始金额、*_cny 字段、汇率依据、店铺和 cost_details。分页/数组列表均包含独立财务事件：赔付record_type=compensation_income，其他退款/调整为settlement_adjustment，负id、quantity=0；不是sales主键，不能调用GET /sales/{sale_id}。物流/平台/物料赔付以结算总金额乘固化汇率计入收入，负数冲减收入、费用为0；缺失汇率仍返回null。先合并完整结果再分页；月度统计采用相同事件取数。商品筛选仅归属明确单一product_id的事件；组合份额未定的事件保留全店汇总，不猜测商品分摊。
 
 新导入的非赔付退款/调整共用商品识别规则，通过明确编码、已有确认映射或无编码时唯一名称保留可靠的单一product_id，因而纳入product_id/本地SKU筛选、月度统计及相同条件导出；识别不到仍接受为未归属结算，不强制商品匹配。组件关联不等于库存出入库，返回实际出库数量仍为0，来源数量保留原值。手工结算补录继续不关联商品，见[导入流程](workflow.md#文件导入)。

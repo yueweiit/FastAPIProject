@@ -6,7 +6,7 @@ const {chromium} = require('playwright');
 const functions = [
     'authHeaders', 'formatApiError', 'escapeHtml', 'loadSales', 'loadSalesRecordStores',
     'salesLedgerFilterParams', 'searchSales', 'clearSalesSearch', 'setSalesExportStatus',
-    'setSalesExportBusy', 'resetSalesExportSession', 'exportSalesRecords',
+    'setSalesExportBusy', 'resetSalesExportSession', 'exportSalesRecords', 'renderMonthlySalesSummary',
 ];
 
 async function verify(browser, file) {
@@ -31,18 +31,22 @@ async function verify(browser, file) {
                 salesProductKeyword: '', salesTotal: 0, reads: [], downloads: [], exportStoreAck: '7', blobReads: 0});
             window.isAdmin = () => ADMIN;
             window.isOperator = () => false;
-            window.renderMonthlySalesSummary = () => {};
             window.renderPagination = () => {};
             window.loadProductOptions = async () => {};
             window.loadPendingConfirmations = async () => {};
             window.SalesLedger = {beginLoad: () => 1, currentLoad: () => true, ready: async () => {},
+                usesReportRate: item => item.exchange_rate_policy === 'store_month_report_v1',
                 render: () => {}, fail: error => {throw error;}};
             window.api = async (_method, url) => {
                 reads.push(url);
                 if (url === '/finance-masters/stores') {
                     return [{id: 7, name: 'Lemos'}, {id: 8, name: '旧店 <img src=x>', is_active: false}];
                 }
-                if (url.startsWith('/sales/monthly-summary?')) return [];
+                if (url.startsWith('/sales/monthly-summary?')) return [{
+                    month: '2026-10', sales_count: 1, sold_quantity: 2, sales_revenue_cny: '40.00',
+                    sales_revenue_mxn: '100.00', sales_cost_cny: '10.00', platform_fee_cny: '5.00',
+                    gross_profit_cny: '25.00', exchange_rate_policy: 'store_month_report_v1',
+                }];
                 return {items: [], total: 0, page: salesPage, page_size: 20};
             };
             window.fetch = async (url, options) => {
@@ -74,6 +78,13 @@ async function verify(browser, file) {
         const currentQuery = path => Object.fromEntries(new URL(reads.find(url => url.startsWith(path)), 'http://fixture').searchParams);
         assert.deepEqual(currentQuery('/sales?'), {store_id: '7', month: '2026-10', page: '1', page_size: '20'});
         assert.deepEqual(currentQuery('/sales/monthly-summary?'), {store_id: '7', month: '2026-10'});
+        const summary = page.locator('.sales-monthly-table');
+        assert.deepEqual((await summary.getByRole('columnheader').allTextContents()).slice(3, 5),
+            ['净商品收入（元）', '净商品收入（MXN）']);
+        await summary.getByRole('cell', {name: 'MXN 100.00', exact: true}).waitFor({state: 'visible'});
+        const amounts = await summary.getByRole('cell').allTextContents();
+        assert.equal(amounts[3], '¥40.00');
+        assert.equal(amounts[4].replace(/\s+/g, ' '), 'MXN 100.00');
 
         const waiting = page.waitForEvent('download');
         await page.locator('#sales-export-button').click();

@@ -48,7 +48,7 @@ async function main(){
    check(el('sales-tbody').innerHTML.includes('核算月份 2026-09'),false);
    check(el('sales-tbody').innerHTML.includes('old-daily'),false);
    check(el('sales-monthly-tbody').innerHTML.includes('¥1.23'),false);
-   check((el('sales-monthly-tbody').innerHTML.match(/后端待更新/g)||[]).length,3);
+   check((el('sales-monthly-tbody').innerHTML.match(/后端待更新/g)||[]).length,4);
    check(el('sales-monthly-tbody').innerHTML.includes('¥10.00'),true);
    check(el('sales-monthly-summary-note').textContent.includes('未确认使用店铺月度报表汇率'),true);
    check(el('sales-monthly-summary-note').textContent.includes('共用各店各月汇率'),false);

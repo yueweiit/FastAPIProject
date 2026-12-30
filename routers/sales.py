@@ -1716,6 +1716,7 @@ async def _sale_import_context(
 
         net_product_sales, other_expense = settlement_amounts(
             first.net_product_sales or Decimal("0"), first.settlement_total or Decimal("0"), first.transaction_type)
+        is_mxn = (first.currency or "").strip().upper() == "MXN"
         for sale_id, share in shares.items():
             if sale_id not in sale_by_id:
                 continue
@@ -1734,6 +1735,8 @@ async def _sale_import_context(
                 },
             )
             context["source_net_product_sales"] += amount
+            if is_mxn:
+                context["source_net_product_sales_mxn"] = context.get("source_net_product_sales_mxn", Decimal(0)) + amount
             context["source_other_expense"] += expense
             if first.transaction_type in COMPENSATION_TRANSACTION_TYPES:
                 context["source_compensation_income"] += amount
@@ -1798,6 +1801,8 @@ async def _sale_import_context(
         revenue, expense = settlement_amounts(entry.net_product_sales or Decimal(0),
             entry.settlement_total or Decimal(0), entry.transaction_type)
         context["source_net_product_sales"] += revenue
+        if (entry.currency or "").strip().upper() == "MXN":
+            context["source_net_product_sales_mxn"] = context.get("source_net_product_sales_mxn", Decimal(0)) + revenue
         context["source_other_expense"] += expense
         if entry.transaction_type in COMPENSATION_TRANSACTION_TYPES:
             context["source_compensation_income"] += revenue
@@ -2251,7 +2256,9 @@ def _monthly_sales_summary(
     cost_contexts=None,
 ) -> list[MonthlySalesSummaryResponse]:
     grouped: dict[str, dict] = {}
-    def add_amounts(group, revenue, expense, cost, provisional):
+    def add_amounts(group, revenue, expense, cost, provisional, *, revenue_mxn=None):
+        if revenue_mxn is not None:
+            group["sales_revenue_mxn"] = group.get("sales_revenue_mxn", Decimal(0)) + revenue_mxn
         group["fx_provisional_count"] = group.get("fx_provisional_count", 0) + int(provisional)
         if revenue is None or expense is None:
             group["fx_missing_count"] += 1
@@ -2291,7 +2298,8 @@ def _monthly_sales_summary(
         source_other_expense = context.get("source_other_expense", sale.platform_fee)
         revenue_cny = convert_report_amount(source_net_product_sales, {"rate_to_cny": rate})
         platform_fee_cny = convert_report_amount(source_other_expense, {"rate_to_cny": rate})
-        add_amounts(group, revenue_cny, platform_fee_cny, cost, context.get("exchange_rate_is_provisional", False))
+        add_amounts(group, revenue_cny, platform_fee_cny, cost, context.get("exchange_rate_is_provisional", False),
+                    revenue_mxn=context.get("source_net_product_sales_mxn"))
 
     summary = []
     for event in financial_events:
@@ -2303,7 +2311,9 @@ def _monthly_sales_summary(
             "cost_review_count": 0,
         })
         group["settlement_event_count"] = group.get("settlement_event_count", 0) + 1
-        add_amounts(group, event.revenue, event.expense, Decimal(0), (event.report_rate or {}).get("is_provisional", False))
+        revenue_mxn = event.original_revenue if (event.currency or "").strip().upper() == "MXN" else None
+        add_amounts(group, event.revenue, event.expense, Decimal(0), (event.report_rate or {}).get("is_provisional", False),
+                    revenue_mxn=revenue_mxn)
     for month in sorted(grouped, reverse=True):
         values = grouped[month]
         if values["fx_missing_count"] or values["cost_review_count"]:
@@ -2321,7 +2331,7 @@ async def monthly_sales_summary(
     user: User = Depends(RequireAnyRole),
     store_id: Annotated[int | None, Query(gt=0)] = None,
 ):
-    """按月份汇总销售记录，金额统一返回人民币。"""
+    """按月份汇总人民币核算金额和墨西哥比索原币收入。"""
     scoped_store_id = _sales_read_store_id(user, store_id)
     sales = await _filtered_sales(db, product_id, keyword, month, user, store_id=store_id)
     import_context_by_sale, _ = await _sale_reporting_context(db, sales, source_store_id=scoped_store_id)

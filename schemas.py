@@ -593,6 +593,7 @@ class MonthlySalesSummaryResponse(BaseModel):
     sales_count: int
     sold_quantity: int
     sales_revenue_cny: Decimal | None = None
+    sales_revenue_mxn: Decimal | None = None
     sales_cost_cny: Decimal = Decimal("0")
     platform_fee_cny: Decimal | None = None
     gross_profit_cny: Decimal | None = None

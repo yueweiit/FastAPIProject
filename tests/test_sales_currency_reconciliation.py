@@ -144,6 +144,40 @@ class SalesCurrencyReconciliationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(row['sales_revenue_cny'])
         self.assertIsNone(row['profit_cny'])
 
+    async def test_monthly_mxn_revenue_uses_filtered_source_shares_without_fx(self):
+        params = {"month": "2026-09"}
+        response = await self.client.get("/sales/monthly-summary", params=params)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIsNone(response.json()[0]["sales_revenue_mxn"])
+
+        self.mxn_order()
+        self.session.add(Product(id=11, sku="PART-2", name="第二组件"))
+        self.session.flush()
+        self.session.add(Sale(id=2, product_id=11, user_id=1, store_id=7, order_no="SALE",
+            quantity=1, selling_price=D("84.9"), total_cost=0, platform_fee=0, profit=D("84.9"),
+            sold_at=datetime(2026, 9, 10)))
+        self.session.flush()
+        self.session.add(SettlementEntryAllocation(settlement_entry_id=1, product_id=11,
+            sale_id=2, component_name="PART-2", quantity=1))
+        self.entry(6, net=10, total=10, quantity=1).sale_id = 1  # 同一销售另有人民币来源。
+        self.entry(7, net=2, total=2, quantity=1, currency="MXN").sale_id = 1
+        for entry_id in (2, 3, 4, 5):
+            self.session.get(SettlementEntry, entry_id).currency = "MXN"
+        self.session.commit()
+        self.unavailable_monthly_rates = True
+        self.queries.clear()
+
+        response = await self.client.get("/sales/monthly-summary", params=params)
+        self.assertEqual(response.status_code, 200, response.text)
+        month = response.json()[0]
+        self.assertEqual(D(month["sales_revenue_mxn"]), D("71.90"))  # 84.90 + 2 - 20 + 5
+        self.assertIsNone(month["sales_revenue_cny"])
+        self.assertEqual(month["settlement_event_count"], 2)
+        filtered = await self.client.get("/sales/monthly-summary", params={**params, "product_id": 11})
+        self.assertEqual(filtered.status_code, 200, filtered.text)
+        self.assertEqual(D(filtered.json()[0]["sales_revenue_mxn"]), D("42.45"))
+        self.assertTrue(set(self.queries) <= {"SELECT"}, self.queries)
+
     async def test_manual_cny_settlement_displays_supplied_source_amounts(self):
         response = await self.client.post('/sales/manual-settlements', json={
             'store_id': 7, 'request_key': 'currency-manual-0001', 'occurred_on': '2026-09-30',

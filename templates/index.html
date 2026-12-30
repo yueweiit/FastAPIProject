@@ -1022,10 +1022,10 @@
             <p id="sales-export-status" class="msg" role="status" aria-live="polite" style="display:none"></p>
             <p id="sales-currency-status" class="msg msg-err" role="status" aria-live="polite" hidden></p>
             <div class="sales-monthly-summary">
-                <div class="sales-monthly-summary-title"><span>月度统计</span><span id="sales-monthly-summary-note">金额均为人民币</span></div>
+                <div class="sales-monthly-summary-title"><span>月度统计</span><span id="sales-monthly-summary-note"></span></div>
                 <div class="table-scroll sales-monthly-scroll">
                     <table class="sales-monthly-table">
-                        <thead><tr><th>月份</th><th>销售记录</th><th>销售数量</th><th>净商品收入（元）</th><th>销售成本（元）</th><th data-sales-cost-text="salesOtherDirectCost"></th><th>毛利（元）</th></tr></thead>
+                        <thead><tr><th>月份</th><th>销售记录</th><th>销售数量</th><th>净商品收入（元）</th><th data-sales-cost-text="salesMonthlyRevenueMxn"></th><th>销售成本（元）</th><th data-sales-cost-text="salesOtherDirectCost"></th><th>毛利（元）</th></tr></thead>
                         <tbody id="sales-monthly-tbody"></tbody>
                     </table>
                 </div>
@@ -3305,11 +3305,18 @@ function renderMonthlySalesSummary(summary) {
     const unavailable = window.PageInteractions.text('salesRateUnavailable');
     const provisional = summary.reduce((count, item) => count + Number(item.fx_provisional_count || 0), 0);
     if (!summary.length) {
-        tbody.innerHTML = '<tr><td colspan="7" class="empty">暂无符合条件的月度数据</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="8" class="empty">暂无符合条件的月度数据</td></tr>';
         note.textContent = salesMonth || '';
         return;
     }
     const money = (value, pending = '汇率缺失') => value == null ? pending : `¥${Number(value).toFixed(2)}`;
+    const mxnFormat = new Intl.NumberFormat(document.documentElement.lang || 'zh-CN', {
+        style: 'currency', currency: 'MXN', currencyDisplay: 'code',
+    });
+    const mxnRevenue = item => {
+        if (!Object.hasOwn(item, 'sales_revenue_mxn')) return unavailable;
+        return item.sales_revenue_mxn == null ? '—' : mxnFormat.format(item.sales_revenue_mxn);
+    };
     const missing = summary.reduce((count, item) => count + Number(item.fx_missing_count || 0), 0);
     const costReview = summary.reduce((count, item) => count + Number(item.cost_review_count || 0), 0);
     tbody.innerHTML = summary.map(item => `<tr>
@@ -3317,6 +3324,7 @@ function renderMonthlySalesSummary(summary) {
         <td>${Number(Number(item.sales_count || 0) + Number(item.settlement_event_count || 0)).toLocaleString('zh-CN')}</td>
         <td>${Number(item.sold_quantity).toLocaleString('zh-CN')}</td>
         <td class="${!compatible(item) || item.sales_revenue_cny == null ? 'fx-missing' : ''}">${compatible(item) ? money(item.sales_revenue_cny) : unavailable}</td>
+        <td>${mxnRevenue(item)}</td>
         <td>¥${Number(item.sales_cost_cny || 0).toFixed(2)}</td>
         <td class="${!compatible(item) || item.platform_fee_cny == null ? 'fx-missing' : ''}">${compatible(item) ? money(item.platform_fee_cny) : unavailable}</td>
         <td class="${!compatible(item) || item.gross_profit_cny == null ? 'fx-missing' : ''}">${compatible(item) ? money(item.gross_profit_cny, item.cost_review_count ? window.PageInteractions.text('batchVoidProfitPending') : '汇率缺失') : unavailable}</td>
