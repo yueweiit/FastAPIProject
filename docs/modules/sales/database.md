@@ -24,7 +24,7 @@
 
 新导入的正来源数量纯运费/退款冲账在 SettlementEntry.raw_data 保存应用元字段 `_settlement_only_reason`，值为 shipping_adjustment、goods_refund 或 amount_adjustment。命中店铺非实物规则时写入 non_inventory。标记用于区分库存影响，保留原始交易类型和来源数量。此类行的 sale_id 及组件 sale_id 为空，公开响应沿用 settlement_adjustment 类型，实际出库数量为 0。公共财务事实查询及计数使用同一标记。导入时由系统生成该标记，文件中的下划线字段会被移除。识别边界见[导入流程](workflow.md#文件导入)。
 
-手工补录复用SalesImportBatch（file_type=manual_settlement）及SettlementEntry，来源product_id/sale_id为空且不生成分摊。source_key使用manual:店铺ID:request_key占用现有唯一键，raw_data保存_manual_settlement及_manual_fingerprint用于来源识别与幂等内容校验；来源数量不等于出库数量，响应出库数为0。未新增表、字段或迁移。
+手工补录复用SalesImportBatch（file_type=manual_settlement）及SettlementEntry，来源product_id/sale_id为空且不生成分摊。source_key使用manual:店铺ID:request_key占用现有唯一键，raw_data保存_manual_settlement及_manual_fingerprint用于来源识别与幂等内容校验。新补录保存仅结算标记`_settlement_only_reason=amount_adjustment`，启动修复也按手工补录批次识别已确认的旧记录。来源数量独立保存，响应出库数为0。
 
 ## sales_product_mappings
 

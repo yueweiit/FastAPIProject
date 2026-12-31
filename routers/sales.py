@@ -1965,7 +1965,8 @@ async def create_manual_settlement(data: ManualSettlementCreate, db: AsyncSessio
             product_id=None, sale_id=None, mapping_status="confirmed", currency="CNY", exchange_rate_to_cny=Decimal(1),
             exchange_rate_date=data.occurred_on, exchange_rate_source="CNY", settlement_date=occurred,
             net_product_sales=data.net_product_sales, settlement_total=data.settlement_total,
-            raw_data={**normalized, "_manual_settlement": True, "_manual_fingerprint": fingerprint})
+            raw_data={**normalized, "_manual_settlement": True, "_manual_fingerprint": fingerprint,
+                      SETTLEMENT_ONLY_KEY: "amount_adjustment"})
         db.add(entry)
         await db.flush()
         await db.refresh(entry)

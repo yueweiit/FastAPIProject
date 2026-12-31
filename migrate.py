@@ -13,6 +13,8 @@ UPDATE settlement_entries se
 SET se.mapping_status = 'pending_confirmation'
 WHERE se.product_id IS NULL AND se.sale_id IS NULL AND se.mapping_status = 'confirmed'
  AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(se.raw_data,'$._settlement_only_reason')),'') NOT IN ({_SETTLEMENT_ONLY_SQL})
+ AND NOT EXISTS (SELECT 1 FROM sales_import_batches batch
+                 WHERE batch.id = se.import_batch_id AND batch.file_type = 'manual_settlement')
  AND NOT EXISTS (SELECT 1 FROM settlement_entry_allocations allocation
                  WHERE allocation.settlement_entry_id = se.id AND allocation.sale_id IS NOT NULL)
 """

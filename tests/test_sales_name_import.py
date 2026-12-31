@@ -8,8 +8,9 @@ from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
 
 from openpyxl import Workbook, load_workbook
-from sqlalchemy import select
+from sqlalchemy import select, text
 
+from migrate import PENDING_MAPPING_REPAIR_SQL
 from models import (Product, InventoryBatch, Sale, SaleCostDetail, SettlementEntry,
                     SettlementEntryAllocation, SalesImportBatch, ProductLine, StoreProduct)
 from routers.reports import _product_line_profit_data
@@ -461,6 +462,46 @@ class ManualSettlementTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(conflict.status_code,409)
         for model in (Sale,SaleCostDetail,SettlementEntryAllocation):self.assertEqual(self.session.scalars(select(model)).all(),[])
         self.assertEqual(self.session.get(InventoryBatch,1).remaining_quantity,10)
+
+    async def test_manual_keeps_confirmation_across_startup_repair(self):
+        payload = {
+            'store_id': 7, 'request_key': 'manual-startup-test-001', 'occurred_on': '2026-09-03',
+            'order_no': 'MANUAL-STARTUP', 'transaction_type': '订单', 'quantity': 2,
+            'net_product_sales': '100.1234', 'settlement_total': '90.2345',
+        }
+        saved = await self.request('POST', '/sales/manual-settlements', json=payload)
+        self.assertEqual(saved.status_code, 200, saved.text)
+        ledger_id = saved.json()['id']
+        entry = self.session.get(SettlementEntry, -ledger_id)
+        batch = self.session.get(SalesImportBatch, entry.import_batch_id)
+        self.assertEqual(entry.raw_data[SETTLEMENT_ONLY_KEY], 'amount_adjustment')
+
+        # SQLite 的 JSON_EXTRACT 已返回解引号的标量，仅适配 MySQL 的更新语法。
+        connection = self.session.connection().connection.driver_connection
+        connection.create_function('JSON_UNQUOTE', 1, lambda value: value)
+        repair = text(PENDING_MAPPING_REPAIR_SQL.replace('UPDATE settlement_entries se', 'UPDATE settlement_entries AS se')
+                      .replace('SET se.mapping_status', 'SET mapping_status'))
+        legacy_data = {key: value for key, value in entry.raw_data.items() if key != SETTLEMENT_ONLY_KEY}
+        for raw_data in (entry.raw_data, legacy_data):
+            entry.raw_data = raw_data
+            self.session.flush()
+            self.assertEqual(self.session.execute(repair).rowcount, 0)
+            self.session.commit()
+            self.session.refresh(entry)
+            self.assertEqual(entry.mapping_status, 'confirmed')
+        self.assertEqual(batch.pending_confirmation, 0)
+
+        retry = await self.request('POST', '/sales/manual-settlements', json=payload)
+        self.assertEqual(retry.status_code, 200, retry.text)
+        self.assertEqual(retry.json()['id'], ledger_id)
+        self.assertEqual(len(self.session.scalars(select(SalesImportBatch)).all()), 1)
+        ledger = (await self.request('GET', '/sales?month=2026-09&store_id=7')).json()
+        self.assertEqual([row['id'] for row in ledger], [ledger_id])
+        self.assertEqual(D(ledger[0]['source_row_settlement_total']), D('90.2345'))
+        self.assertEqual(ledger[0]['quantity'], 0)
+        for model in (Sale, SaleCostDetail, SettlementEntryAllocation):
+            self.assertEqual(self.session.scalars(select(model)).all(), [])
+        self.assertEqual(self.session.scalars(select(InventoryBatch.remaining_quantity)).all(), [10, 10, 10])
 
     async def test_manual_invalid_fields_refund_sign_and_store_permissions(self):
         payload={'store_id':7,'request_key':'manual-test-negative','occurred_on':'2026-09-03','order_no':'REFUND',
